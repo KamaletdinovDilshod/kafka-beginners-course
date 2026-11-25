@@ -779,6 +779,164 @@ while (true) {
 
 Manual commits provide control over when Kafka considers records consumed, but they do not magically create exactly-once external side effects. A crash after the external operation succeeds but before the offset commit can still cause the operation to run again. Consumers should use idempotency or coordinate the side effect and offset when stronger guarantees are required.
 
+### Consumer offset reset behavior
+
+The `auto.offset.reset` setting controls where a consumer starts **only when Kafka cannot find a valid committed offset for a particular consumer-group partition**.
+
+It is used when:
+
+- a consumer group reads a partition for the first time;
+- a new partition is added and the group has no offset for it;
+- committed group offsets have expired or been deleted;
+- the committed offset is outside the partition's currently available log range, for example because retention deleted older records;
+- the application explicitly seeks to an invalid offset.
+
+It is **not** used when the group already has a valid committed offset. Changing `auto.offset.reset` from `latest` to `earliest` does not make an existing group replay the topic.
+
+Kafka 3.9 supports three values:
+
+| Value | Behavior when no valid offset exists | Typical use |
+|---|---|---|
+| `earliest` | Start at the earliest record still retained in the partition | Rebuilds, data pipelines, and consumers that must process available history |
+| `latest` | Start at the current log end and wait for new records | Live-only consumers that do not need earlier records |
+| `none` | Throw an exception instead of choosing a position automatically | Strict applications where missing offset state must be investigated |
+
+`latest` is the Kafka 3.9 default:
+
+```java
+properties.setProperty("auto.offset.reset", "earliest");
+```
+
+#### Example: earliest, latest, and none
+
+Suppose retention has left these offsets in a partition:
+
+```text
+earliest available                         log end
+        120   121   122   ...   149   150   151
+         |                             |     |
+         +------ retained records -----+     +-- next offset
+```
+
+For a group with no committed offset:
+
+- `earliest` starts at offset `120`, not necessarily offset `0`;
+- `latest` starts at offset `151`, so records `120` through `150` are not delivered to that group;
+- `none` fails instead of selecting either position.
+
+“Latest” means the end position at the time the reset occurs. Records produced afterward are consumed normally.
+
+#### A committed offset takes precedence
+
+Suppose group `orders-service` has committed offset `140`:
+
+```text
+auto.offset.reset = earliest
+committed offset  = 140
+starting position = 140
+```
+
+Kafka uses `140` because it is valid. The reset policy is only a fallback.
+
+To deliberately replay records, use one of these approaches:
+
+- use a new `group.id`, which has no committed offsets;
+- call `seek()`, `seekToBeginning()`, or another position-control API;
+- stop the group and use the `kafka-consumer-groups.sh --reset-offsets` administrative command.
+
+Using a new group ID creates a separate logical subscriber; it does not change the offsets of the original group.
+
+For an administrative reset, first stop the consumers in the group, preview the change, and then execute it:
+
+```shell
+bin/kafka-consumer-groups.sh \
+  --bootstrap-server 127.0.0.1:9092 \
+  --group orders-service \
+  --topic orders \
+  --reset-offsets \
+  --to-earliest \
+  --dry-run
+
+bin/kafka-consumer-groups.sh \
+  --bootstrap-server 127.0.0.1:9092 \
+  --group orders-service \
+  --topic orders \
+  --reset-offsets \
+  --to-earliest \
+  --execute
+```
+
+Other administrative targets include `--to-latest`, `--to-offset`, `--shift-by`, and `--to-datetime`. Always preview the affected partitions and offsets before using `--execute`.
+
+#### Reset policy versus commit policy
+
+Offset reset and offset commit settings solve different problems:
+
+```text
+auto.offset.reset   -> Where should this partition start if progress is missing?
+enable.auto.commit  -> Should current progress be saved automatically?
+commitSync/Async    -> When should manually managed progress be saved?
+```
+
+For example, `enable.auto.commit=false` does not mean the consumer starts from the beginning. If a valid committed offset already exists, Kafka resumes from it. If no valid offset exists, `auto.offset.reset` chooses the fallback position.
+
+#### Manual seeking overrides the current position
+
+The consumer can explicitly control an assigned partition's next fetch position:
+
+```java
+consumer.seek(partition, 500L);                 // Next record: offset 500
+consumer.seekToBeginning(List.of(partition));   // Earliest retained offset
+consumer.seekToEnd(List.of(partition));         // Current consumable end
+```
+
+For `isolation.level=read_committed`, the consumable end is the last stable offset rather than a position beyond records belonging to an open transaction.
+
+The partition must already be assigned to that consumer. With manual `assign()`, seek after assigning the partitions. With group-managed `subscribe()`, seek inside `onPartitionsAssigned()` so the position is restored again after later rebalances.
+
+Calling `seek()` changes the running consumer's fetch position, but it does not by itself change the group's committed offset. A later commit is required if restarts should resume from the new progress.
+
+The inspection APIs do not move the current position:
+
+```java
+Map<TopicPartition, Long> starts =
+        consumer.beginningOffsets(partitions);
+
+Map<TopicPartition, Long> ends =
+        consumer.endOffsets(partitions);
+```
+
+#### Retention can make a committed offset invalid
+
+Consider a stopped consumer that committed offset `50`. While it is offline, retention deletes all records below offset `120`:
+
+```text
+committed offset: 50
+current log range: 120 ... 150
+```
+
+Offset `50` no longer exists. On restart:
+
+- `earliest` resets to `120`;
+- `latest` resets to `151`;
+- `none` surfaces the problem as an exception.
+
+An offset reset cannot restore records that Kafka has already deleted. It only selects a position within the data still retained.
+
+#### Rebalances do not normally reset offsets
+
+During a rebalance, the new owner of a partition normally resumes from the group's committed offset. The reset policy is consulted separately for each partition only if that partition lacks a valid offset.
+
+When offsets are stored in an external database, `onPartitionsAssigned()` should load the database position and call `seek()`. If the database has no row, the application must explicitly choose a fallback—such as the earliest offset, the latest offset, or a fatal error—rather than accidentally relying on an unsuitable default.
+
+#### Caution with `latest` and newly added partitions
+
+With `latest`, records can be skipped when a topic's partition count increases. Producers may write to a new partition before the consumer group discovers and receives it. Because that partition has no committed offset, the consumer resets to its then-current end and skips records written during the discovery gap.
+
+Use `earliest` when those records must be processed, or establish an explicit deployment and offset-initialization procedure for new partitions.
+
+Kafka 3.9 accepts only `earliest`, `latest`, and `none` for the consumer configuration. Newer Kafka releases may support additional reset policies, but those values must not be copied into this project's Kafka 3.9 client configuration without upgrading and verifying compatibility.
+
 ### Consumer offset commit strategies
 
 An offset commit strategy answers two questions:
@@ -918,7 +1076,182 @@ Transactions do not automatically include database writes, HTTP requests, emails
 
 As a practical default, use manual synchronous batch commits after successful processing. Move to asynchronous or per-partition tracking only when measurements or concurrency requirements justify the additional complexity.
 
-Official references: [Kafka 3.9 consumer configuration](https://kafka.apache.org/39/generated/consumer_config.html) and [KafkaConsumer automatic commit documentation](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html).
+### Advanced: manual assignment and external offsets
+
+Some applications need more control than Kafka's normal group-managed offset storage provides. They may need to:
+
+- assign specific partitions to specific application instances at startup;
+- restore positions from a database rather than Kafka's `__consumer_offsets` topic;
+- store processing results and offsets in the same database transaction;
+- preserve partition-local state on a particular machine;
+- implement custom ownership, failover, or replay rules.
+
+Two Kafka APIs have different responsibilities:
+
+- `assign()` selects the partitions that a consumer owns;
+- `seek()` changes the next offset that the consumer will read from an already assigned partition.
+
+Therefore, manual startup normally uses **`assign()` followed by `seek()`**, not `seek()` alone.
+
+There are two distinct architectures. They cannot be mixed on the same consumer:
+
+| Architecture | Partition owner | Rebalances | How database offsets are restored |
+|---|---|---|---|
+| `assign()` + `seek()` | The application | No Kafka group rebalances | Load after `assign()`, then call `seek()` |
+| `subscribe()` + `ConsumerRebalanceListener` | Kafka's group coordinator | Yes | Load and call `seek()` in `onPartitionsAssigned()` |
+
+Kafka does not allow a consumer to use manual `assign()` and group-managed `subscribe()` at the same time. Call `unsubscribe()` before switching modes, although applications should normally choose one model and keep it consistent.
+
+#### Modeling offsets in a database
+
+Store one row for each logical consumer group, topic, and partition. Store the **next offset to consume**, not the last processed offset:
+
+```sql
+CREATE TABLE consumer_offsets (
+    consumer_group VARCHAR(255) NOT NULL,
+    topic          VARCHAR(255) NOT NULL,
+    partition_id   INTEGER      NOT NULL,
+    next_offset    BIGINT       NOT NULL,
+    owner_id       VARCHAR(255),
+    lease_version  BIGINT       NOT NULL DEFAULT 0,
+    updated_at     TIMESTAMP    NOT NULL,
+    PRIMARY KEY (consumer_group, topic, partition_id)
+);
+```
+
+For example, after successfully processing offset `41`, persist `next_offset = 42`.
+
+The `owner_id` and `lease_version` fields are useful when several instances can take ownership of a partition. A new owner increments or replaces the lease version, and database updates from an older owner are rejected. This **fencing** prevents a paused or disconnected consumer from overwriting progress written by the partition's new owner.
+
+If record processing changes data in the same database, update the business data and `consumer_offsets` row in one database transaction:
+
+```text
+begin database transaction
+        |
+        +--> apply business change
+        |
+        +--> save next_offset
+        |
+commit database transaction
+```
+
+A crash before the commit saves neither change. A successful commit saves both. This can provide an exactly-once database effect for that transaction. It does not make unrelated HTTP calls, emails, or writes to other systems atomic.
+
+#### Option 1: manual `assign()` and `seek()`
+
+Use manual assignment when the application already knows which partitions each instance must own and does not want Kafka to redistribute them automatically.
+
+```java
+properties.setProperty("enable.auto.commit", "false");
+
+TopicPartition partition0 = new TopicPartition("orders", 0);
+TopicPartition partition1 = new TopicPartition("orders", 1);
+List<TopicPartition> partitions = List.of(partition0, partition1);
+
+consumer.assign(partitions);
+
+for (TopicPartition partition : partitions) {
+    OptionalLong nextOffset = offsetStore.load(
+            "orders-service",
+            partition.topic(),
+            partition.partition()
+    );
+
+    if (nextOffset.isPresent()) {
+        consumer.seek(partition, nextOffset.getAsLong());
+    } else {
+        consumer.seekToBeginning(List.of(partition));
+    }
+}
+
+while (true) {
+    ConsumerRecords<String, String> records =
+            consumer.poll(Duration.ofMillis(500));
+
+    for (ConsumerRecord<String, String> record : records) {
+        database.inTransaction(() -> {
+            process(record);
+            offsetStore.save(
+                    "orders-service",
+                    record.topic(),
+                    record.partition(),
+                    record.offset() + 1
+            );
+        });
+    }
+}
+```
+
+Manual assignment disables Kafka's group coordination for those partitions. Adding or removing another consumer does not trigger a rebalance, a failed consumer's partitions are not automatically transferred, and `ConsumerRebalanceListener` is not invoked. The application or its deployment platform must handle:
+
+- ensuring that two live instances do not own the same partition;
+- assigning newly created partitions;
+- detecting failed owners and transferring their partitions;
+- fencing the previous owner before the replacement starts;
+- balancing partitions when instances are added or removed.
+
+This model is useful when partition ownership is tied to local state or is controlled by a separate scheduler. It is usually unnecessary for ordinary stateless consumers.
+
+#### Option 2: `subscribe()` with external offsets
+
+Use `subscribe()` when Kafka should continue distributing partitions across the consumer group, but offsets must be stored in a database. A `ConsumerRebalanceListener` connects Kafka's assignment lifecycle to the external offset store:
+
+```java
+properties.setProperty("enable.auto.commit", "false");
+
+Map<TopicPartition, Long> processedOffsets = new HashMap<>();
+
+consumer.subscribe(List.of("orders"), new ConsumerRebalanceListener() {
+    @Override
+    public void onPartitionsAssigned(Collection<TopicPartition> partitions) {
+        for (TopicPartition partition : partitions) {
+            OptionalLong nextOffset = offsetStore.load(
+                    "orders-service",
+                    partition.topic(),
+                    partition.partition()
+            );
+
+            if (nextOffset.isPresent()) {
+                consumer.seek(partition, nextOffset.getAsLong());
+            }
+        }
+    }
+
+    @Override
+    public void onPartitionsRevoked(Collection<TopicPartition> partitions) {
+        finishInFlightWork(partitions);
+        offsetStore.saveAllCompleted(partitions, processedOffsets);
+        partitions.forEach(processedOffsets::remove);
+    }
+
+    @Override
+    public void onPartitionsLost(Collection<TopicPartition> partitions) {
+        // Ownership may already belong to another consumer. Do not write stale
+        // offsets unless the database uses a valid fencing token.
+        partitions.forEach(processedOffsets::remove);
+    }
+});
+```
+
+The listener callbacks run on the consumer thread as part of `poll()`. Keep them bounded and do not perform unbounded waits. If records are processed by worker threads, stop dispatching work for revoked partitions, wait only according to a defined timeout, and persist the highest contiguous completed offset per partition.
+
+Do not wait until a rebalance to save progress. A process can crash without receiving `onPartitionsRevoked()`, so persist completed offsets regularly during normal processing as well. The callback is the final graceful handoff opportunity, not the primary persistence mechanism.
+
+Important callback behavior:
+
+- `onPartitionsAssigned()` loads each newly assigned partition's database offset and calls `seek()` before normal fetching continues.
+- `onPartitionsRevoked()` finishes or stops work and persists completed progress before ownership moves under normal conditions.
+- `onPartitionsLost()` means ownership may already have moved; writing an unfenced offset could overwrite progress from the new owner.
+
+#### Choosing between the two models
+
+Prefer Kafka-managed `subscribe()` with Kafka-managed offsets for most consumers. Add a `ConsumerRebalanceListener` when the consumer maintains partition-specific state or external offsets.
+
+Choose `subscribe()` with database offsets when Kafka should handle scaling and failover but the application needs offsets coordinated with database state.
+
+Choose `assign()` with database offsets only when the application has a separate, reliable partition-ownership system and deliberately accepts responsibility for balancing, failure detection, fencing, and newly added partitions.
+
+Official references: [Kafka 3.9 consumer configuration](https://kafka.apache.org/39/generated/consumer_config.html), [Kafka 3.9 `KafkaConsumer` API](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html), [Kafka 3.9 `ConsumerRebalanceListener` API](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.html), and [Kafka 3.9 basic operations](https://kafka.apache.org/39/operations/basic-kafka-operations/).
 
 A **consumer-group rebalance** is the process of changing which consumer owns each topic partition. The partition data does not physically move between consumers; only the group assignment changes.
 

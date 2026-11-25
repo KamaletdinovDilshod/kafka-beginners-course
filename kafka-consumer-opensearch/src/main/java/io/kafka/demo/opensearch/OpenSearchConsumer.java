@@ -9,12 +9,14 @@ import org.apache.http.auth.UsernamePasswordCredentials;
 import org.apache.http.client.CredentialsProvider;
 import org.apache.http.impl.client.BasicCredentialsProvider;
 import org.apache.http.impl.client.DefaultConnectionKeepAliveStrategy;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.common.serialization.StringDeserializer;
+import org.opensearch.action.bulk.BulkRequest;
+import org.opensearch.action.bulk.BulkResponse;
 import org.opensearch.action.index.IndexRequest;
-import org.opensearch.action.index.IndexResponse;
 import org.opensearch.client.RequestOptions;
 import org.opensearch.client.RestClient;
 import org.opensearch.client.RestHighLevelClient;
@@ -82,7 +84,7 @@ public class OpenSearchConsumer {
         properties.setProperty("value.deserializer", StringDeserializer.class.getName());
         properties.setProperty("group.id", groupId);
         properties.setProperty("auto.offset.reset", "latest");
-
+        properties.setProperty(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "false");
         //create a consumer
         return new KafkaConsumer<>(properties);
 
@@ -144,6 +146,8 @@ public class OpenSearchConsumer {
                 int recordCount = records.count();
                 log.info("Received " + recordCount + " record(s)");
 
+                BulkRequest bulkRequest = new BulkRequest();
+
                 for (ConsumerRecord<String, String> record : records) {
                     // send the record into OpenSearch
 
@@ -151,8 +155,9 @@ public class OpenSearchConsumer {
                     // strategy 1
 
                     // define an ID using Kafka Record coordinates
-                    String id = record.topic() + "_" + record.partition() + "_" + record.offset();
-                    log.info("This is ID: " + id);
+//                    String id = record.topic() + "_" + record.partition() + "_" + record.offset();
+//                    log.info("This is ID: " + id);
+
                     try {
 
                         // strategy 2
@@ -163,13 +168,33 @@ public class OpenSearchConsumer {
                                 .source(normalizeDocument(record.value()), XContentType.JSON)
                                 .id(recordId);
 
-                        IndexResponse response = openSearchClient.index(indexRequest, RequestOptions.DEFAULT);
+//                        IndexResponse response = openSearchClient.index(indexRequest, RequestOptions.DEFAULT);
 
-                        log.info(response.getId());
+//                        log.info(response.getId());
+
+                        bulkRequest.add(indexRequest);
                     } catch (Exception e) {
 
                     }
 
+                }
+
+
+                if (bulkRequest.numberOfActions() > 0) {
+
+                    BulkResponse bulkResponse = openSearchClient.bulk(bulkRequest, RequestOptions.DEFAULT);
+
+                    log.info("Inserted " + bulkResponse.getItems().length + " record(s).");
+
+                    try {
+                        Thread.sleep(1000);
+                    } catch (InterruptedException e) {
+                        e.printStackTrace();
+                    }
+
+                    // commit offsets after the batch is consumer
+                    consumer.commitSync();
+                    log.info("Offsets have been commited!");
                 }
             }
         }
