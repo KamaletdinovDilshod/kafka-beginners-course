@@ -779,6 +779,145 @@ while (true) {
 
 Manual commits provide control over when Kafka considers records consumed, but they do not magically create exactly-once external side effects. A crash after the external operation succeeds but before the offset commit can still cause the operation to run again. Consumers should use idempotency or coordinate the side effect and offset when stronger guarantees are required.
 
+### Consumer offset commit strategies
+
+An offset commit strategy answers two questions:
+
+1. **When should progress be committed?** Before processing, after every record, after a batch, periodically, during a rebalance, or as part of a transaction.
+2. **How should it be committed?** Automatically, synchronously, asynchronously, or transactionally.
+
+The appropriate strategy depends on the required delivery semantics, processing cost, throughput, and acceptable replay window.
+
+| Strategy | Commit timing | Main advantage | Main tradeoff |
+|---|---|---|---|
+| Automatic commit | Periodically as polling advances | Minimal application code | Commit timing is indirect and unsafe with unfinished asynchronous work |
+| Synchronous batch commit | After a processed poll batch | Simple failure handling and clear at-least-once behavior | Blocks while Kafka acknowledges the commit |
+| Asynchronous batch commit | After a processed poll batch | Higher throughput because processing does not wait for the commit | Failures require callback handling and careful offset ordering |
+| Hybrid async/sync | Async during normal processing; sync during shutdown or revocation | Good throughput with a stronger final commit attempt | More lifecycle and error-handling logic |
+| Per-record commit | After each successfully processed record | Small replay window | Many commit requests and lower throughput |
+| Per-partition/contiguous commit | After the highest continuously completed offset in each partition | Works with uneven or parallel processing | Requires explicit progress tracking |
+| Transactional offset commit | Atomically with Kafka output records | Exactly-once Kafka-to-Kafka processing | Additional transaction cost and complexity; does not include arbitrary external systems |
+
+#### Synchronous commits with `commitSync()`
+
+`commitSync()` blocks until the commit succeeds, an unrecoverable error occurs, or the configured timeout expires. It is the clearest manual strategy when correctness and simple error handling matter more than the latency of each commit.
+
+```java
+properties.setProperty("enable.auto.commit", "false");
+
+while (true) {
+    ConsumerRecords<String, String> records =
+            consumer.poll(Duration.ofMillis(500));
+
+    for (ConsumerRecord<String, String> record : records) {
+        process(record);
+    }
+
+    if (!records.isEmpty()) {
+        consumer.commitSync();
+    }
+}
+```
+
+This is an at-least-once batch strategy: all records are processed before the offsets returned by the poll are committed. A crash after processing but before `commitSync()` succeeds causes some or all of that batch to be read again.
+
+#### Asynchronous commits with `commitAsync()`
+
+`commitAsync()` sends the commit without blocking the processing loop. Always provide a callback if commit failures matter; without one, asynchronous commit errors are discarded.
+
+```java
+consumer.commitAsync((offsets, exception) -> {
+    if (exception != null) {
+        log.error("Offset commit failed for {}", offsets, exception);
+    }
+});
+```
+
+Kafka sends multiple asynchronous commits and invokes their callbacks in invocation order. Even so, do not blindly retry an old failed offset from a callback: a newer offset may already have succeeded, and a manual retry of the older value could move the committed position backward. Record the failure, stop the consumer when correctness requires it, or let a later commit advance the position.
+
+Asynchronous commits reduce blocking, but they do not change the delivery guarantee. Committing after successful processing still gives at-least-once behavior; committing before processing gives at-most-once behavior.
+
+#### Hybrid asynchronous and synchronous commits
+
+A common throughput-oriented pattern uses `commitAsync()` while processing normally and `commitSync()` at controlled lifecycle boundaries:
+
+```java
+try {
+    while (true) {
+        ConsumerRecords<String, String> records =
+                consumer.poll(Duration.ofMillis(500));
+
+        for (ConsumerRecord<String, String> record : records) {
+            process(record);
+        }
+
+        if (!records.isEmpty()) {
+            consumer.commitAsync((offsets, exception) -> {
+                if (exception != null) {
+                    log.error("Asynchronous commit failed for {}", offsets, exception);
+                }
+            });
+        }
+    }
+} finally {
+    consumer.commitSync();
+    consumer.close();
+}
+```
+
+A synchronous commit waits for callbacks from earlier asynchronous commits before it returns. The final commit should represent only successfully completed work; do not use it to commit a batch that is still being processed.
+
+#### Commit frequency: per record, per batch, or periodically
+
+Commit frequency controls the tradeoff between commit overhead and the amount of work that may be replayed:
+
+- **Per record:** commit `record.offset() + 1` after processing each record. This minimizes duplicate work after a crash but adds a network round trip for every record when using `commitSync()`.
+- **Per poll batch:** process every record returned by `poll()` and commit once. This is simple and efficient, but the entire uncommitted part of the batch can be replayed.
+- **Every N records or T seconds:** track successfully processed offsets and commit periodically. This provides a configurable balance between throughput and replay size.
+
+The committed value is always the **next** offset to consume:
+
+```java
+TopicPartition partition =
+        new TopicPartition(record.topic(), record.partition());
+
+Map<TopicPartition, OffsetAndMetadata> offsets = Map.of(
+        partition,
+        new OffsetAndMetadata(record.offset() + 1)
+);
+
+consumer.commitSync(offsets);
+```
+
+#### Per-partition commits and parallel processing
+
+A poll can return records from several partitions. When processing speeds differ, committing the consumer's complete position can skip unfinished work. Track progress separately for each partition and commit only the highest **contiguous** successfully processed offset:
+
+```text
+partition 0: offsets 10, 11, 12 completed -> commit 13
+partition 1: offsets 20, 21 completed; 22 still running -> commit 22
+```
+
+Never commit offset `23` for partition 1 until offset `22` has completed, even if offset `23` finishes first. Otherwise, a crash can cause the unfinished offset `22` to be skipped after restart.
+
+`KafkaConsumer` is not thread-safe. Keep polling and committing on the consumer thread, collect completion information from workers through a thread-safe handoff, and pause partitions when necessary to prevent unbounded in-flight work.
+
+#### Commits during rebalancing and shutdown
+
+When using manual commits, a rebalance can transfer a partition before the next normal commit. A `ConsumerRebalanceListener` should stop or drain work for revoked partitions and synchronously commit their successfully processed offsets in `onPartitionsRevoked()`.
+
+With cooperative rebalancing, the callback may contain only the partitions that are actually moving, so commit and clean up only those partitions. `onPartitionsLost()` is different: the consumer may no longer own those partitions, so it may be too late to commit their offsets safely.
+
+During graceful shutdown, stop accepting new work, finish or cancel the current work according to the application's policy, commit only completed offsets, and then close the consumer. Closing the consumer is not a replacement for an explicit manual commit decision.
+
+#### Transactional commits
+
+For Kafka-to-Kafka processing, a transactional producer can write output records and include the consumed offsets in the same Kafka transaction. Use the producer's transaction APIs and `sendOffsetsToTransaction()` instead of a separate consumer `commitSync()`. Either the output records and offsets are committed together, or neither is committed. Downstream consumers must use `isolation.level=read_committed` to avoid seeing aborted transactional records.
+
+Transactions do not automatically include database writes, HTTP requests, emails, or other external side effects. Those operations still require idempotency, deduplication, an outbox/inbox pattern, or another coordination mechanism.
+
+As a practical default, use manual synchronous batch commits after successful processing. Move to asynchronous or per-partition tracking only when measurements or concurrency requirements justify the additional complexity.
+
 Official references: [Kafka 3.9 consumer configuration](https://kafka.apache.org/39/generated/consumer_config.html) and [KafkaConsumer automatic commit documentation](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html).
 
 A **consumer-group rebalance** is the process of changing which consumer owns each topic partition. The partition data does not physically move between consumers; only the group assignment changes.

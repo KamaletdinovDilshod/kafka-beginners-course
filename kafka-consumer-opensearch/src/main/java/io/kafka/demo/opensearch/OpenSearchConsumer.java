@@ -100,6 +100,17 @@ public class OpenSearchConsumer {
         return jsonDocument.toString();
     }
 
+    private static String extractId(String json) {
+
+        //gson library
+        return JsonParser.parseString(json)
+                .getAsJsonObject()
+                .get("meta")
+                .getAsJsonObject()
+                .get("id")
+                .getAsString();
+    }
+
     static void main(String[] args) throws IOException {
         // first create an OpenSearch Client
         RestHighLevelClient openSearchClient = createOpenSearchClient();
@@ -121,7 +132,7 @@ public class OpenSearchConsumer {
                 log.info("The Wikimedia Index has been created!");
             } else {
                 log.info("The Wikimedia Index already exists");
-            }   
+            }
 
             //we subscribe the consumer
             consumer.subscribe(Collections.singleton("wikimedia.recentchange"));
@@ -139,10 +150,18 @@ public class OpenSearchConsumer {
 
                     // strategy 1
 
+                    // define an ID using Kafka Record coordinates
+                    String id = record.topic() + "_" + record.partition() + "_" + record.offset();
+                    log.info("This is ID: " + id);
                     try {
 
+                        // strategy 2
+                        // we extract the ID from the JSON value
+                        String recordId = extractId(record.value());
+
                         IndexRequest indexRequest = new IndexRequest("wikimedia")
-                                .source(normalizeDocument(record.value()), XContentType.JSON);
+                                .source(normalizeDocument(record.value()), XContentType.JSON)
+                                .id(recordId);
 
                         IndexResponse response = openSearchClient.index(indexRequest, RequestOptions.DEFAULT);
 
