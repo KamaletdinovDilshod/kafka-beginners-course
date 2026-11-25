@@ -1,0 +1,158 @@
+package io.kafka.demo.opensearch;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import org.apache.http.HttpHost;
+import org.apache.http.auth.AuthScope;
+import org.apache.http.auth.UsernamePasswordCredentials;
+import org.apache.http.client.CredentialsProvider;
+import org.apache.http.impl.client.BasicCredentialsProvider;
+import org.apache.http.impl.client.DefaultConnectionKeepAliveStrategy;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.opensearch.action.index.IndexRequest;
+import org.opensearch.action.index.IndexResponse;
+import org.opensearch.client.RequestOptions;
+import org.opensearch.client.RestClient;
+import org.opensearch.client.RestHighLevelClient;
+import org.opensearch.client.indices.CreateIndexRequest;
+import org.opensearch.client.indices.GetIndexRequest;
+import org.opensearch.common.xcontent.XContentType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.IOException;
+import java.net.URI;
+import java.time.Duration;
+import java.util.Collections;
+import java.util.Properties;
+
+public class OpenSearchConsumer {
+
+    private static final String DEFAULT_OPENSEARCH_URL = "http://localhost:9200";
+
+    public static RestHighLevelClient createOpenSearchClient() {
+        String connectionString = System.getenv().getOrDefault("OPENSEARCH_URL", DEFAULT_OPENSEARCH_URL);
+        URI connectionUri = URI.create(connectionString);
+        String scheme = connectionUri.getScheme() == null ? "http" : connectionUri.getScheme();
+        int port = connectionUri.getPort() == -1
+                ? ("https".equalsIgnoreCase(scheme) ? 443 : 80)
+                : connectionUri.getPort();
+        HttpHost host = new HttpHost(connectionUri.getHost(), port, scheme);
+
+        String userInfo = connectionUri.getUserInfo();
+        if (userInfo == null || userInfo.isBlank()) {
+            return new RestHighLevelClient(RestClient.builder(host));
+        }
+
+        String[] credentials = userInfo.split(":", 2);
+        if (credentials.length != 2) {
+            throw new IllegalArgumentException("OpenSearch URL must contain both a username and password");
+        }
+
+        CredentialsProvider credentialsProvider = new BasicCredentialsProvider();
+        credentialsProvider.setCredentials(
+                AuthScope.ANY,
+                new UsernamePasswordCredentials(credentials[0], credentials[1])
+        );
+
+        return new RestHighLevelClient(
+                RestClient.builder(host)
+                        .setHttpClientConfigCallback(httpClientBuilder -> httpClientBuilder
+                                .setDefaultCredentialsProvider(credentialsProvider)
+                                .setKeepAliveStrategy(new DefaultConnectionKeepAliveStrategy()))
+        );
+    }
+
+    private static KafkaConsumer<String, String> createKafkaConsumer() {
+        String groupId = "consumer-opensearch-demo";
+
+        // create consumer properties
+        Properties properties = new Properties();
+
+        // Connect to the local Kafka broker without authentication.
+        properties.setProperty("bootstrap.servers", "127.0.0.1:9092");
+        properties.setProperty("security.protocol", "PLAINTEXT");
+
+        // create consumer configs
+        properties.setProperty("key.deserializer", StringDeserializer.class.getName());
+        properties.setProperty("value.deserializer", StringDeserializer.class.getName());
+        properties.setProperty("group.id", groupId);
+        properties.setProperty("auto.offset.reset", "latest");
+
+        //create a consumer
+        return new KafkaConsumer<>(properties);
+
+    }
+
+    private static String normalizeDocument(String document) {
+        JsonObject jsonDocument = JsonParser.parseString(document).getAsJsonObject();
+        JsonElement logParams = jsonDocument.get("log_params");
+
+        // OpenSearch cannot map the same field as both an object and a scalar.
+        if (logParams != null && !logParams.isJsonObject()) {
+            jsonDocument.remove("log_params");
+        }
+
+        return jsonDocument.toString();
+    }
+
+    static void main(String[] args) throws IOException {
+        // first create an OpenSearch Client
+        RestHighLevelClient openSearchClient = createOpenSearchClient();
+
+        // create our Kafka Client
+        KafkaConsumer<String, String> consumer = createKafkaConsumer();
+
+        Logger log = LoggerFactory.getLogger(OpenSearchConsumer.class.getSimpleName());
+
+        // we need to create the index an OpenSearch if it doesn't exist already
+
+        try (openSearchClient; consumer) {
+
+            boolean indexExists = openSearchClient.indices().exists(new GetIndexRequest("wikimedia"), RequestOptions.DEFAULT);
+
+            if (!indexExists) {
+                CreateIndexRequest request = new CreateIndexRequest("wikimedia");
+                openSearchClient.indices().create(request, RequestOptions.DEFAULT);
+                log.info("The Wikimedia Index has been created!");
+            } else {
+                log.info("The Wikimedia Index already exists");
+            }   
+
+            //we subscribe the consumer
+            consumer.subscribe(Collections.singleton("wikimedia.recentchange"));
+
+            while (true) {
+
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(3000));
+
+                int recordCount = records.count();
+                log.info("Received " + recordCount + " record(s)");
+
+                for (ConsumerRecord<String, String> record : records) {
+                    // send the record into OpenSearch
+
+
+                    // strategy 1
+
+                    try {
+
+                        IndexRequest indexRequest = new IndexRequest("wikimedia")
+                                .source(normalizeDocument(record.value()), XContentType.JSON);
+
+                        IndexResponse response = openSearchClient.index(indexRequest, RequestOptions.DEFAULT);
+
+                        log.info(response.getId());
+                    } catch (Exception e) {
+
+                    }
+
+                }
+            }
+        }
+    }
+}
