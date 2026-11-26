@@ -13,6 +13,7 @@ import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.errors.WakeupException;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.opensearch.action.bulk.BulkRequest;
 import org.opensearch.action.bulk.BulkResponse;
@@ -34,7 +35,11 @@ import java.util.Properties;
 
 public class OpenSearchConsumer {
 
+    static Logger log = LoggerFactory.getLogger(OpenSearchConsumer.class.getSimpleName());
+
+
     private static final String DEFAULT_OPENSEARCH_URL = "http://localhost:9200";
+
 
     public static RestHighLevelClient createOpenSearchClient() {
         String connectionString = System.getenv().getOrDefault("OPENSEARCH_URL", DEFAULT_OPENSEARCH_URL);
@@ -120,7 +125,22 @@ public class OpenSearchConsumer {
         // create our Kafka Client
         KafkaConsumer<String, String> consumer = createKafkaConsumer();
 
-        Logger log = LoggerFactory.getLogger(OpenSearchConsumer.class.getSimpleName());
+        final Thread mainThread = Thread.currentThread();
+
+        // adding the shutdown hook
+        Runtime.getRuntime().addShutdownHook(new Thread() {
+            public void run() {
+                log.info("Detected a shutdown, let's exit by calling consumer.wakeup()...");
+                consumer.wakeup();
+
+                // join the main thread to allow the execution of the code in the main thread
+                try {
+                    mainThread.join();
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
 
         // we need to create the index an OpenSearch if it doesn't exist already
 
@@ -176,9 +196,7 @@ public class OpenSearchConsumer {
                     } catch (Exception e) {
 
                     }
-
                 }
-
 
                 if (bulkRequest.numberOfActions() > 0) {
 
@@ -197,6 +215,14 @@ public class OpenSearchConsumer {
                     log.info("Offsets have been commited!");
                 }
             }
+        } catch (WakeupException e) {
+            log.info("Consumer is starting to shut down");
+        } catch (Exception e) {
+            log.error("Unexpected exception in the consumer", e);
+        } finally {
+            consumer.close(); // close the consumer, this will also commit offsets
+            openSearchClient.close();
+            log.info("The consumer is now gracefully shut down");
         }
     }
 }

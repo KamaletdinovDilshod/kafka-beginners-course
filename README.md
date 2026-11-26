@@ -781,161 +781,59 @@ Manual commits provide control over when Kafka considers records consumed, but t
 
 ### Consumer offset reset behavior
 
-The `auto.offset.reset` setting controls where a consumer starts **only when Kafka cannot find a valid committed offset for a particular consumer-group partition**.
-
-It is used when:
-
-- a consumer group reads a partition for the first time;
-- a new partition is added and the group has no offset for it;
-- committed group offsets have expired or been deleted;
-- the committed offset is outside the partition's currently available log range, for example because retention deleted older records;
-- the application explicitly seeks to an invalid offset.
-
-It is **not** used when the group already has a valid committed offset. Changing `auto.offset.reset` from `latest` to `earliest` does not make an existing group replay the topic.
+`auto.offset.reset` tells Kafka where to start when a consumer group has no valid committed offset for a partition.
 
 Kafka 3.9 supports three values:
 
-| Value | Behavior when no valid offset exists | Typical use |
-|---|---|---|
-| `earliest` | Start at the earliest record still retained in the partition | Rebuilds, data pipelines, and consumers that must process available history |
-| `latest` | Start at the current log end and wait for new records | Live-only consumers that do not need earlier records |
-| `none` | Throw an exception instead of choosing a position automatically | Strict applications where missing offset state must be investigated |
-
-`latest` is the Kafka 3.9 default:
+- `earliest`: read from the oldest record that Kafka still has;
+- `latest`: ignore existing records and wait for new ones;
+- `none`: fail if Kafka cannot find a committed offset.
 
 ```java
 properties.setProperty("auto.offset.reset", "earliest");
 ```
 
-#### Example: earliest, latest, and none
-
-Suppose retention has left these offsets in a partition:
+For example, assume a partition contains offsets `0` through `99` and a new consumer group starts:
 
 ```text
-earliest available                         log end
-        120   121   122   ...   149   150   151
-         |                             |     |
-         +------ retained records -----+     +-- next offset
+earliest -> starts at 0
+latest   -> starts at 100 and waits for the next record
+none     -> throws an exception
 ```
 
-For a group with no committed offset:
-
-- `earliest` starts at offset `120`, not necessarily offset `0`;
-- `latest` starts at offset `151`, so records `120` through `150` are not delivered to that group;
-- `none` fails instead of selecting either position.
-
-“Latest” means the end position at the time the reset occurs. Records produced afterward are consumed normally.
-
-#### A committed offset takes precedence
-
-Suppose group `orders-service` has committed offset `140`:
+The important part is that this setting is only a fallback. If the group already committed offset `42`, the consumer starts at `42` regardless of whether the reset setting is `earliest` or `latest`.
 
 ```text
-auto.offset.reset = earliest
-committed offset  = 140
-starting position = 140
+valid committed offset exists -> use it
+no valid committed offset     -> use auto.offset.reset
 ```
 
-Kafka uses `140` because it is valid. The reset policy is only a fallback.
+A committed offset can become invalid when old records are deleted by retention. If Kafka now keeps offsets `60` through `99`, but the group committed offset `42`, then:
 
-To deliberately replay records, use one of these approaches:
+- `earliest` starts at `60`;
+- `latest` starts at `100`;
+- `none` fails.
 
-- use a new `group.id`, which has no committed offsets;
-- call `seek()`, `seekToBeginning()`, or another position-control API;
-- stop the group and use the `kafka-consumer-groups.sh --reset-offsets` administrative command.
+`earliest` does not always mean offset `0`. It means the earliest offset that is still available.
 
-Using a new group ID creates a separate logical subscriber; it does not change the offsets of the original group.
-
-For an administrative reset, first stop the consumers in the group, preview the change, and then execute it:
-
-```shell
-bin/kafka-consumer-groups.sh \
-  --bootstrap-server 127.0.0.1:9092 \
-  --group orders-service \
-  --topic orders \
-  --reset-offsets \
-  --to-earliest \
-  --dry-run
-
-bin/kafka-consumer-groups.sh \
-  --bootstrap-server 127.0.0.1:9092 \
-  --group orders-service \
-  --topic orders \
-  --reset-offsets \
-  --to-earliest \
-  --execute
-```
-
-Other administrative targets include `--to-latest`, `--to-offset`, `--shift-by`, and `--to-datetime`. Always preview the affected partitions and offsets before using `--execute`.
-
-#### Reset policy versus commit policy
-
-Offset reset and offset commit settings solve different problems:
-
-```text
-auto.offset.reset   -> Where should this partition start if progress is missing?
-enable.auto.commit  -> Should current progress be saved automatically?
-commitSync/Async    -> When should manually managed progress be saved?
-```
-
-For example, `enable.auto.commit=false` does not mean the consumer starts from the beginning. If a valid committed offset already exists, Kafka resumes from it. If no valid offset exists, `auto.offset.reset` chooses the fallback position.
-
-#### Manual seeking overrides the current position
-
-The consumer can explicitly control an assigned partition's next fetch position:
+Changing this setting does not reset an existing consumer group. To replay data, use a new `group.id`, reset the group's offsets with `kafka-consumer-groups.sh`, or explicitly call `seek()`:
 
 ```java
-consumer.seek(partition, 500L);                 // Next record: offset 500
-consumer.seekToBeginning(List.of(partition));   // Earliest retained offset
-consumer.seekToEnd(List.of(partition));         // Current consumable end
+consumer.seek(partition, 10L);
+consumer.seekToBeginning(List.of(partition));
+consumer.seekToEnd(List.of(partition));
 ```
 
-For `isolation.level=read_committed`, the consumable end is the last stable offset rather than a position beyond records belonging to an open transaction.
+The partition must already be assigned before calling these methods. `seek()` changes the current consumer position, but it does not save that position as a committed offset.
 
-The partition must already be assigned to that consumer. With manual `assign()`, seek after assigning the partitions. With group-managed `subscribe()`, seek inside `onPartitionsAssigned()` so the position is restored again after later rebalances.
-
-Calling `seek()` changes the running consumer's fetch position, but it does not by itself change the group's committed offset. A later commit is required if restarts should resume from the new progress.
-
-The inspection APIs do not move the current position:
-
-```java
-Map<TopicPartition, Long> starts =
-        consumer.beginningOffsets(partitions);
-
-Map<TopicPartition, Long> ends =
-        consumer.endOffsets(partitions);
-```
-
-#### Retention can make a committed offset invalid
-
-Consider a stopped consumer that committed offset `50`. While it is offline, retention deletes all records below offset `120`:
+Offset reset and offset commit are separate ideas:
 
 ```text
-committed offset: 50
-current log range: 120 ... 150
+auto.offset.reset  -> where to start when no valid offset exists
+offset commit      -> where to continue after a restart or rebalance
 ```
 
-Offset `50` no longer exists. On restart:
-
-- `earliest` resets to `120`;
-- `latest` resets to `151`;
-- `none` surfaces the problem as an exception.
-
-An offset reset cannot restore records that Kafka has already deleted. It only selects a position within the data still retained.
-
-#### Rebalances do not normally reset offsets
-
-During a rebalance, the new owner of a partition normally resumes from the group's committed offset. The reset policy is consulted separately for each partition only if that partition lacks a valid offset.
-
-When offsets are stored in an external database, `onPartitionsAssigned()` should load the database position and call `seek()`. If the database has no row, the application must explicitly choose a fallback—such as the earliest offset, the latest offset, or a fatal error—rather than accidentally relying on an unsuitable default.
-
-#### Caution with `latest` and newly added partitions
-
-With `latest`, records can be skipped when a topic's partition count increases. Producers may write to a new partition before the consumer group discovers and receives it. Because that partition has no committed offset, the consumer resets to its then-current end and skips records written during the discovery gap.
-
-Use `earliest` when those records must be processed, or establish an explicit deployment and offset-initialization procedure for new partitions.
-
-Kafka 3.9 accepts only `earliest`, `latest`, and `none` for the consumer configuration. Newer Kafka releases may support additional reset policies, but those values must not be copied into this project's Kafka 3.9 client configuration without upgrading and verifying compatibility.
+Kafka 3.9 accepts `earliest`, `latest`, and `none`. Do not use reset values from newer Kafka versions in this project without upgrading the client.
 
 ### Consumer offset commit strategies
 
