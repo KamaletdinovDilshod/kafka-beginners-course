@@ -1151,6 +1151,42 @@ Choose `assign()` with database offsets only when the application has a separate
 
 Official references: [Kafka 3.9 consumer configuration](https://kafka.apache.org/39/generated/consumer_config.html), [Kafka 3.9 `KafkaConsumer` API](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html), [Kafka 3.9 `ConsumerRebalanceListener` API](https://kafka.apache.org/39/javadoc/org/apache/kafka/clients/consumer/ConsumerRebalanceListener.html), and [Kafka 3.9 basic operations](https://kafka.apache.org/39/operations/basic-kafka-operations/).
 
+### Controlling consumer liveness
+
+Consumers using group-managed `subscribe()` communicate with a **consumer group coordinator**, which is a broker responsible for tracking the group's members and coordinating partition assignments. Kafka uses two related mechanisms to decide whether a consumer is still healthy:
+
+| Mechanism | Main setting | What it detects |
+|---|---|---|
+| Heartbeats | `session.timeout.ms` | A consumer process that has crashed, lost its network connection, or can no longer communicate with the coordinator |
+| Poll progress | `max.poll.interval.ms` | An application that is still running but is taking too long to call `poll()` again |
+
+The consumer sends periodic heartbeats to the coordinator. If the coordinator receives no heartbeat before `session.timeout.ms` expires, it removes the consumer from the group and starts a rebalance so another consumer can take over its partitions. With the classic consumer group protocol, `heartbeat.interval.ms` controls how frequently the client sends these heartbeats and must be shorter than the session timeout.
+
+Heartbeats alone are not enough. A background heartbeat thread could remain alive while the application thread is stuck processing a record forever. Kafka therefore also requires the application to call `poll()` within `max.poll.interval.ms`. If a dynamic consumer exceeds this interval, Kafka treats it as no longer making progress and reassigns its partitions.
+
+```text
+consumer application
+    |-- poll() progress --------------------------|
+    |                                             v
+    |                                      max.poll.interval.ms
+    |
+    |-- heartbeat --> consumer group coordinator
+                           |
+                           v
+                    session.timeout.ms
+```
+
+These timers answer different questions:
+
+- **Heartbeats:** “Can Kafka still communicate with this consumer?”
+- **Polling:** “Is the consumer application still processing records and returning to `poll()`?”
+
+The duration passed to `poll(Duration)` is not `max.poll.interval.ms`. The duration only limits how long that individual call may wait for records; `max.poll.interval.ms` limits the time between successive calls to `poll()`.
+
+If record processing can take a long time, applications can reduce the number of records returned per call with `max.poll.records`, move controlled work to worker threads while continuing to poll safely, or increase `max.poll.interval.ms` to match the real worst-case processing time. The consumer must not simply increase timeouts without considering how much longer failure detection and partition takeover will then take.
+
+### Consumer group rebalancing
+
 A **consumer-group rebalance** is the process of changing which consumer owns each topic partition. The partition data does not physically move between consumers; only the group assignment changes.
 
 Within one consumer group, a partition is assigned to at most one consumer at a time. One consumer can own multiple partitions:
@@ -1370,6 +1406,58 @@ Kafka's surrounding tools cover more than basic production and consumption:
 - **Schema Registry-style systems** manage event schemas and compatibility, often with Avro, Protobuf, or JSON Schema;
 - **CDC connectors** publish database row changes as events;
 - **monitoring tools** track broker health, throughput, consumer lag, replication, and storage.
+
+### Kafka Connect architecture
+
+Kafka Connect moves data between Kafka and external systems without requiring us to write a producer or consumer for every integration.
+
+```text
+source system -> source connector -> Kafka topic -> sink connector -> sink system
+```
+
+Following the flow in the diagram:
+
+1. A source connector reads data from a system such as PostgreSQL, MongoDB, an API, or a file.
+2. Its source tasks produce that data to Kafka topics.
+3. Sink tasks consume records from Kafka topics.
+4. The sink connector writes those records to a target such as Elasticsearch, MySQL, S3, or Redis.
+
+The Connect cluster and the Kafka cluster are separate. Kafka brokers store the records. Connect workers run the connector code that moves them.
+
+The main parts are:
+
+- **Worker:** a running Kafka Connect process. It provides the REST API, loads plugins, and runs connector tasks.
+- **Connector:** the configuration for one integration. It decides what work needs to be done.
+- **Task:** the part that actually reads or writes records. A connector can create several tasks for parallelism.
+- **Plugin:** the connector implementation installed on every worker that may run it.
+
+```text
+Connect cluster
+  worker 1 -> source task 0, sink task 1
+  worker 2 -> source task 1
+  worker 3 -> sink task 0
+```
+
+If a worker fails in distributed mode, Connect moves its connectors and tasks to the remaining workers. Adding workers gives the cluster more capacity, but a connector cannot use more tasks than its source or sink can split into useful units. `tasks.max` is a limit, not a promise that all those tasks will be created.
+
+Kafka Connect has two modes:
+
+- **Standalone mode:** one worker process. It is simple and useful for development, but it has no worker-level failover.
+- **Distributed mode:** several workers share the work. This is the normal production setup because it supports scaling and fault tolerance.
+
+In distributed mode, Connect stores its own state in Kafka topics:
+
+- connector and task configurations in `config.storage.topic`;
+- source offsets in `offset.storage.topic`;
+- connector and task status in `status.storage.topic`.
+
+These are internal Connect topics, not the business-data topics used by the source and sink connectors.
+
+Connect also manages progress. A source connector stores where it stopped reading the source system. A sink connector uses Kafka consumer offsets to track which Kafka records it has handled. Delivery guarantees still depend on the connector and the external system, so a connector should not be assumed to provide exactly-once behavior automatically.
+
+Use Kafka Connect when a suitable connector already exists and the job is mainly moving or lightly transforming data. Use a normal producer, consumer, or Kafka Streams application when the integration requires substantial business logic.
+
+Official reference: [Kafka 3.9 Connect overview and user guide](https://kafka.apache.org/39/kafka-connect/).
 
 Modern Kafka clusters use the Kafka Raft metadata mode, commonly called KRaft, to manage cluster metadata without Apache ZooKeeper.
 
