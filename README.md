@@ -267,6 +267,294 @@ properties.setProperty(
 
 The broker addresses provide entry points to one logical Kafka cluster. Do not mix brokers from unrelated clusters in the same `bootstrap.servers` list.
 
+#### `listeners` versus `advertised.listeners`
+
+These settings answer different networking questions:
+
+- `listeners` defines the local interfaces and ports on which the broker opens server sockets. A bind address such as `0.0.0.0` means “listen on every interface.”
+- `advertised.listeners` defines the hostnames and ports that the broker publishes in cluster metadata. Clients use those published endpoints for their later direct connections.
+
+`0.0.0.0` is useful for binding but must not be advertised: it is not a destination that a remote client can resolve to a particular broker. Every advertised hostname must resolve from the intended client network, route to the correct broker, and expose the advertised port.
+
+```mermaid
+flowchart LR
+    EXT["External client"] -->|"bootstrap via<br/>broker-1.example.com:9093"| EL["EXTERNAL listener"]
+    INT["Internal service"] -->|"bootstrap via<br/>broker-1.kafka.local:29092"| IL["INTERNAL listener"]
+
+    subgraph B["Kafka broker 1"]
+        EL --> KB["Broker process"]
+        IL --> KB
+    end
+
+    KB --> META["Metadata advertises<br/>EXTERNAL: broker-1.example.com:9093<br/>INTERNAL: broker-1.kafka.local:29092"]
+    META -.-> EXT
+    META -.-> INT
+
+    classDef client fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef broker fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef metadata fill:#f5f7fa,color:#202a38,stroke:#687386,stroke-width:1px;
+    class EXT,INT client;
+    class EL,IL,KB broker;
+    class META metadata;
+```
+
+For example, a cloud broker might have private address `10.0.1.10` and a public DNS name `broker-1.example.com`. Advertising only the private address works for applications inside the private network but fails for an Internet or office-network client. Advertising only the public endpoint may force internal traffic through a public path. Separate listener names let each client use the correct network route:
+
+```properties
+listeners=INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9093
+
+advertised.listeners=INTERNAL://broker-1.kafka.local:29092,\
+  EXTERNAL://broker-1.example.com:9093
+
+listener.security.protocol.map=INTERNAL:SASL_SSL,EXTERNAL:SASL_SSL
+inter.broker.listener.name=INTERNAL
+```
+
+`INTERNAL` and `EXTERNAL` are listener names, not security protocols. `listener.security.protocol.map` maps each name to `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT`, or `SASL_SSL`. Brokers use the listener selected by `inter.broker.listener.name` for replication and other broker-to-broker traffic.
+
+Clients implicitly select a listener by the bootstrap address and port they use. After connecting through a listener, they receive the advertised broker endpoints associated with that listener. Kafka does not inspect an arbitrary client's location and invent a reachable address; the operator must configure the listener topology correctly.
+
+The same principle applies to Docker:
+
+```properties
+listeners=INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092
+advertised.listeners=INTERNAL://kafka:29092,EXTERNAL://localhost:9092
+listener.security.protocol.map=INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+inter.broker.listener.name=INTERNAL
+```
+
+| Client location | Address it should use |
+|---|---|
+| Another container on the Compose network | `kafka:29092` |
+| An application running on the host machine | `localhost:9092` |
+| A client on another computer | A routable server DNS name or IP—not `localhost` |
+
+The Docker service name `kafka` normally resolves only inside its container network. Conversely, `localhost` inside a container refers to that container itself, not the Kafka container or the Windows host.
+
+##### What should `advertised.listeners` contain?
+
+Start from the client's network location and advertise the address that the client can actually resolve and reach:
+
+| Client environment | Typical advertised endpoint | Notes |
+|---|---|---|
+| Application on the same machine | `localhost:9092` | Suitable only when every client is on that broker host |
+| Containers on one Docker network | `kafka:29092` | Use the Compose service name and container port |
+| Private cloud or data-center network | `broker-1.kafka.internal:9093` | Prefer private DNS; security groups and routing must permit access |
+| Client connected through a VPN or private peering | `broker-1.kafka.internal:9093` | The VPN must provide both private DNS resolution and network routes |
+| Kubernetes workloads | A stable per-broker service DNS name | Each broker needs an address that routes specifically to that broker |
+| Remote client using a public network | `broker-1.example.com:9094` | Use public DNS, TLS, authentication, firewall restrictions, and preferably a private connectivity option |
+
+Prefer stable DNS names to literal IP addresses when possible. DNS makes infrastructure changes easier and lets TLS certificates identify brokers by hostname. The advertised DNS name must appear in the certificate's subject alternative names when hostname verification is enabled.
+
+For a multi-broker cluster, every broker must publish a distinct reachable endpoint. If several brokers share one public NAT address, map a separate external port to each broker or provide a separate per-broker load balancer or address:
+
+```text
+broker 1 internal kafka-1:29092 -> public kafka.example.com:19092
+broker 2 internal kafka-2:29092 -> public kafka.example.com:29092
+broker 3 internal kafka-3:29092 -> public kafka.example.com:39092
+```
+
+The corresponding external advertisements must use those mapped ports:
+
+```properties
+# Broker 1
+advertised.listeners=INTERNAL://kafka-1:29092,EXTERNAL://kafka.example.com:19092
+
+# Broker 2
+advertised.listeners=INTERNAL://kafka-2:29092,EXTERNAL://kafka.example.com:29092
+
+# Broker 3
+advertised.listeners=INTERNAL://kafka-3:29092,EXTERNAL://kafka.example.com:39092
+```
+
+A single generic load-balancer endpoint may be useful for bootstrapping, but ordinary Kafka clients subsequently connect to the individual broker endpoints returned in metadata. Each advertised endpoint must therefore route to its intended broker; one load balancer that sends every connection to an arbitrary broker does not solve broker discovery by itself.
+
+Before choosing an advertised endpoint, verify all of the following from the client environment:
+
+1. DNS resolves the hostname to the intended address.
+2. A network route exists and the firewall permits the advertised port.
+3. NAT, port publishing, or the load balancer sends that endpoint to the correct broker.
+4. The listener's security protocol matches the client's configuration.
+5. A TLS certificate, when used, is trusted and covers the advertised hostname.
+6. Metadata for every broker contains an endpoint reachable from that same client network.
+
+Do not expose an unauthenticated `PLAINTEXT` Kafka listener directly to a public network. Prefer VPNs, private links, peering, or managed private endpoints. If public exposure is unavoidable, use `SASL_SSL` or properly configured mutual TLS together with least-privilege authorization and strict firewall rules.
+
+Typical symptoms of an incorrect advertised listener include:
+
+- the bootstrap connection succeeds, but produce or consume requests later time out;
+- client logs show connection attempts to `localhost`, a container ID, or a private hostname that the client cannot reach;
+- every broker advertises the same endpoint, so clients cannot connect to the actual partition leaders;
+- TLS hostname verification fails because the advertised hostname is absent from the broker certificate;
+- internal traffic unexpectedly leaves the private network or passes through a public load balancer.
+
+When troubleshooting, first connect to a bootstrap endpoint, inspect the broker metadata returned to the client, and test DNS resolution and TCP reachability for **every advertised broker endpoint** from the same environment where the client runs.
+
+### Encryption in transit with TLS
+
+Kafka can protect network traffic with TLS, the same cryptographic protocol used by HTTPS. TLS provides three important properties while records travel between two endpoints:
+
+- **confidentiality:** a network observer cannot read the Kafka protocol payload;
+- **integrity:** modification of encrypted traffic is detected;
+- **server authentication:** the client verifies that it connected to a broker whose certificate is trusted and valid for the advertised hostname.
+
+Kafka configuration still uses the historical name `SSL`, but current deployments use TLS. Compare an unencrypted and encrypted listener:
+
+```mermaid
+flowchart TB
+    subgraph PLAIN["PLAINTEXT listener"]
+        C1["Kafka client<br/>producer or consumer"] -->|"unencrypted Kafka protocol bytes"| B1["Kafka broker<br/>PLAINTEXT"]
+        O1["Network observer"] -.->|"traffic may be read or modified"| C1
+    end
+
+    subgraph SECURE["TLS-protected listener"]
+        C2["Kafka client<br/>producer or consumer"] -->|"encrypted and integrity-protected TLS tunnel"| B2["Kafka broker<br/>SSL or SASL_SSL"]
+        O2["Network observer"] -.->|"can see endpoints and traffic volume,<br/>but not the Kafka payload"| C2
+    end
+
+    classDef client fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef broker fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef observer fill:#fff1f0,color:#9f1d20,stroke:#d9363e,stroke-width:2px;
+
+    class C1,C2 client;
+    class B1,B2 broker;
+    class O1,O2 observer;
+```
+
+The listener security protocols mean:
+
+| Protocol | Encryption | Authentication |
+|---|---|---|
+| `PLAINTEXT` | No | No protocol-level client authentication |
+| `SSL` | TLS | Broker certificate; optional client certificates for mutual TLS |
+| `SASL_PLAINTEXT` | No | SASL authentication, but credentials and data lack TLS protection |
+| `SASL_SSL` | TLS | Broker certificate plus SASL client authentication |
+
+Port numbers do not determine security. `9092` is commonly used for a local plaintext listener and `9093` is sometimes used for TLS, but either port can be configured for any listener protocol. The client's `security.protocol` must match the protocol configured for the broker address it uses.
+
+A minimal TLS client configuration commonly includes:
+
+```properties
+bootstrap.servers=kafka-1.example.com:9093,kafka-2.example.com:9093
+security.protocol=SSL
+ssl.truststore.location=/path/to/client.truststore.p12
+ssl.truststore.password=change-me
+ssl.truststore.type=PKCS12
+ssl.endpoint.identification.algorithm=https
+```
+
+The truststore contains the certificate authority certificates used to verify broker certificates. Hostname verification should remain enabled, and each broker certificate must cover the hostname published in `advertised.listeners`. For mutual TLS, the client also needs a private key and certificate through `ssl.keystore.location`, while the broker enables or requires client-certificate authentication.
+
+TLS should be considered for every network hop that carries sensitive Kafka data:
+
+- producers and consumers to brokers;
+- broker-to-broker replication;
+- Kafka Connect, Kafka Streams, and administration clients to brokers;
+- KRaft controller and broker communication when configured on separate secured listeners;
+- Schema Registry and other services on both their HTTP and Kafka connections.
+
+TLS is **encryption in transit**, not encryption at rest or application-level end-to-end encryption. A broker terminates TLS and can access the record bytes it must store and serve. Protecting log segments, backups, local caches, application logs, and disks requires separate controls such as storage encryption and access restrictions. If even Kafka brokers must not see plaintext, the application must encrypt selected fields or the full payload before producing it and manage those encryption keys outside Kafka.
+
+TLS adds certificate management, handshakes, encryption, and decryption work. Modern JVMs and CPUs optimize this substantially, and long-lived Kafka connections amortize handshake cost, but the overhead is not universally negligible. Benchmark realistic message sizes, connection counts, cipher suites, and throughput, then monitor handshake failures, certificate expiry, request latency, and broker CPU usage.
+
+### Authentication with mTLS and SASL
+
+Authentication answers **“Who is this client?”** A broker accepts Kafka requests only after the client proves an identity and Kafka maps that identity to a principal. Authentication is different from encryption and authorization:
+
+```text
+TLS encryption  -> protects data while it crosses the network
+authentication  -> establishes the client or broker identity
+authorization   -> decides what that authenticated principal may do
+```
+
+For example, a successfully authenticated principal can still be denied permission to produce to `payments`, consume from `orders`, create topics, or inspect a consumer group. Kafka ACLs or another configured authorizer enforce those permissions.
+
+```mermaid
+sequenceDiagram
+    participant C as Kafka client
+    participant B as Kafka broker
+    participant V as Credential or certificate verifier
+    participant A as Kafka authorizer
+
+    C->>B: Open connection and negotiate TLS when configured
+    B-->>C: Present broker certificate
+    C->>B: Present client certificate, SASL credentials, or token
+    B->>V: Verify authentication evidence
+    V-->>B: Authenticated principal
+    B-->>C: Authentication succeeds
+    C->>B: Kafka request
+    B->>A: Is this principal allowed to perform this operation?
+    A-->>B: Allow or deny
+    B-->>C: Response or authorization error
+```
+
+Kafka supports several common client-authentication mechanisms:
+
+| Mechanism | Client identity | Important considerations |
+|---|---|---|
+| Mutual TLS (`SSL`) | X.509 client certificate | The broker requests or requires a client certificate and maps its subject to a Kafka principal. Provides encryption and mutual certificate authentication. |
+| SASL/SCRAM-SHA-256 or SCRAM-SHA-512 | Username and password | A common Kafka-native choice. Use it with `SASL_SSL` so credentials and records travel inside TLS. |
+| SASL/OAUTHBEARER | Access token | Useful with an identity provider. Production deployments need secure token validation and callback-handler configuration. |
+| SASL/GSSAPI | Kerberos identity | Common in environments that already operate Kerberos infrastructure. |
+| SASL/PLAIN | Username and password | Simple, but credentials are not protected by the mechanism itself; use only inside `SASL_SSL`. |
+
+#### Authentication mechanism details
+
+**Mutual TLS (mTLS).** With ordinary one-way TLS, the client validates the broker certificate. With mTLS, the broker also requests and validates a client certificate. Kafka derives a principal from the certificate identity, optionally using principal-mapping rules. This avoids application passwords but requires a well-operated public-key infrastructure for issuing, rotating, revoking, and monitoring certificates.
+
+**SASL/PLAIN.** `PLAIN` is a SASL authentication mechanism that sends a username and password to the broker as part of the SASL exchange. It does not protect those credentials on its own, so it should be combined with TLS by setting `security.protocol=SASL_SSL`. The similarly named `SASL_PLAINTEXT` value is a transport choice with no TLS; it is not the name of the PLAIN mechanism.
+
+Whether a PLAIN password change requires a broker restart depends on how the broker obtains credentials. Credentials placed in static broker JAAS configuration commonly require configuration reload or restart, while a custom callback handler or external identity store may support dynamic changes. A restart is therefore not an inherent property of SASL/PLAIN.
+
+**SASL/SCRAM.** SCRAM uses a salted challenge-response exchange. The broker stores a salted verifier rather than the plaintext password, making it preferable to PLAIN when Kafka-managed usernames and passwords are required. Kafka supports `SCRAM-SHA-256` and `SCRAM-SHA-512`; use `SASL_SSL` as well so the whole connection is encrypted and the broker is authenticated.
+
+In a modern Kafka 3.9 KRaft cluster, SCRAM credentials are stored in the Kafka metadata log—not ZooKeeper. User credentials can be added or changed administratively without restarting every broker, although clients must receive the new secret safely and credential rotation should be planned to avoid an outage. References to SCRAM credentials living in ZooKeeper apply to older ZooKeeper-based clusters.
+
+**SASL/GSSAPI (Kerberos).** GSSAPI lets Kafka use Kerberos tickets and service principals. Microsoft Active Directory can participate because it supports Kerberos, but GSSAPI is not specific to Active Directory. It fits organizations that already operate Kerberos realms, keytabs, time synchronization, and ticket lifecycle management; introducing Kerberos only for Kafka can add substantial operational complexity.
+
+**SASL/OAUTHBEARER.** Clients authenticate with time-limited bearer tokens, commonly obtained from an OAuth 2.0 or OpenID Connect identity provider. A production deployment must validate signatures, issuers, audiences, expiry, and relevant claims through appropriate broker callback handlers or platform integration. TLS remains necessary because possession of a bearer token may be sufficient to impersonate its owner until the token expires.
+
+The configuration has two independent choices:
+
+```properties
+# Transport: should normally include TLS
+security.protocol=SASL_SSL
+
+# Authentication mechanism inside that transport
+sasl.mechanism=SCRAM-SHA-512
+```
+
+Choose a mechanism based on the identity systems the organization can operate reliably:
+
+| Situation | Common fit |
+|---|---|
+| Existing certificate authority and strong workload identity | Mutual TLS |
+| Kafka-managed application accounts | SCRAM over TLS |
+| Existing Kerberos environment | GSSAPI over TLS |
+| Central OAuth/OIDC identity provider and short-lived tokens | OAUTHBEARER over TLS |
+| Small development environment | PLAIN over TLS, with non-production credentials |
+
+`SSL` can authenticate clients when mutual TLS is enabled. `SASL_SSL` first establishes a TLS-protected connection and then performs SASL authentication inside it. `SASL_PLAINTEXT` authenticates without encrypting the connection and is generally unsuitable across untrusted networks.
+
+A SCRAM client configuration can look like this:
+
+```properties
+bootstrap.servers=kafka-1.example.com:9093,kafka-2.example.com:9093
+security.protocol=SASL_SSL
+sasl.mechanism=SCRAM-SHA-512
+sasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required \
+  username="orders-service" \
+  password="replace-with-a-secret";
+ssl.truststore.location=/path/to/client.truststore.p12
+ssl.truststore.password=replace-with-a-secret
+ssl.truststore.type=PKCS12
+ssl.endpoint.identification.algorithm=https
+```
+
+Do not commit real passwords, tokens, private keys, or truststore passwords to source control. Supply them through an approved secrets system or supported configuration provider and rotate them regularly.
+
+Operationally, use a distinct principal for each application or workload, grant least-privilege ACLs, secure broker-to-broker and KRaft controller identities, and monitor authentication and authorization failures. Certificate expiry, clock skew, hostname mismatches, incorrect SASL mechanisms, missing ACLs, and credentials configured on the wrong listener are common causes of secure-connection failures.
+
 ### Consumer
 
 A consumer subscribes to one or more topics and polls Kafka for records. It deserializes the bytes and performs application-specific work.
@@ -568,6 +856,122 @@ When a topic forces a codec that differs from the producer's codec, the broker m
 
 Compression is workload-dependent. Measure throughput, latency, CPU usage, and compression ratio with representative data before choosing a codec. For JSON event streams, `lz4` or `zstd` are common starting points rather than universal answers.
 
+### Handling large messages
+
+Kafka is optimized for streams of moderate-sized records. Large records such as videos, archives, model files, or multi-megabyte documents consume more producer, broker, replica, and consumer resources; make retries expensive; reduce batching efficiency; and can cause head-of-line blocking. There are two main approaches.
+
+#### Option 1: Store the payload externally
+
+The preferred design for very large binary objects is often the **claim-check pattern**. The producer uploads the object to durable external storage and publishes only a small, immutable reference through Kafka:
+
+```mermaid
+flowchart LR
+    P["Producer"] -->|"1. upload large object"| STORE[("Object storage<br/>S3, Azure Blob, GCS,<br/>MinIO, or HDFS")]
+    STORE -->|"2. stable object key,<br/>version, and checksum"| P
+    P -->|"3. small reference event"| K[("Kafka topic")]
+    K -->|"4. reference event"| C["Consumer"]
+    C -->|"5. retrieve object"| STORE
+
+    classDef application fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef storage fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:2px;
+    class P,C application;
+    class K kafka;
+    class STORE storage;
+```
+
+A reference event might contain:
+
+```json
+{
+  "eventId": "event-3821",
+  "objectKey": "videos/2026/12/video-3821.mp4",
+  "objectVersion": "7f93c1",
+  "contentType": "video/mp4",
+  "size": 524288000,
+  "checksum": "sha256:abc123..."
+}
+```
+
+Upload the object before publishing the reference. If the upload succeeds but Kafka production fails permanently, the object becomes orphaned, so a cleanup or reconciliation process is still necessary. Consumers need retries for temporarily unavailable objects and should verify the size, version, and checksum before processing.
+
+Use stable object identifiers rather than placing an expiring signed URL in a long-retained event. An authorized consumer can obtain a short-lived URL when it processes the record. Coordinate the object's lifecycle with Kafka retention, consumer downtime, replay requirements, security rules, and deletion workflows; the object must still exist whenever a legitimate consumer replays its reference.
+
+#### Option 2: Send the large record through Kafka
+
+Sending a record such as a 10 MiB payload directly through Kafka is possible, but all stages of the path must support the resulting record batch:
+
+```mermaid
+flowchart LR
+    P["Producer<br/>max.request.size"] --> K["Leader broker<br/>max.message.bytes"]
+    K --> R["Follower broker<br/>replica.fetch.max.bytes"]
+    K --> C["Consumer<br/>max.partition.fetch.bytes"]
+
+    classDef application fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    class P,C application;
+    class K,R kafka;
+```
+
+The related Kafka 3.9 settings are:
+
+| Component | Setting | What it limits |
+|---|---|---|
+| Producer | `max.request.size` | Total produce-request size and effectively the maximum uncompressed record-batch size sent by that producer |
+| Broker default | `message.max.bytes` | Largest record batch accepted for topics without an override, after compression when compression is enabled |
+| Topic override | `max.message.bytes` | Per-topic replacement for the broker's `message.max.bytes` default |
+| Follower replication | `replica.fetch.max.bytes` | Target bytes fetched per partition by a follower |
+| Follower response | `replica.fetch.response.max.bytes` | Target size of the complete follower fetch response |
+| Consumer partition | `max.partition.fetch.bytes` | Target bytes returned for one partition in a consumer fetch |
+| Consumer response | `fetch.max.bytes` | Target size of an entire consumer fetch response |
+
+`message.max.bytes` and `max.message.bytes` intentionally have similar but different names. The broker property supplies the cluster-wide default. A topic-level `max.message.bytes` override is sufficient when only a particular topic needs a different limit; it is not necessary to increase the broker default for every topic as well.
+
+Do not set every limit to exactly the raw payload size. Serialization, keys, headers, record-batch framing, compression behavior, and the possibility of several batches in one request require headroom. For an intended maximum serialized payload near 10 MiB, an illustrative starting point might use a 12 MiB batch/request limit and then be verified by load testing:
+
+```properties
+# Producer
+max.request.size=12582912
+
+# Broker defaults when all relevant topics need the larger limit
+message.max.bytes=12582912
+replica.fetch.max.bytes=12582912
+replica.fetch.response.max.bytes=52428800
+
+# Consumer
+max.partition.fetch.bytes=12582912
+fetch.max.bytes=52428800
+```
+
+If only one topic should accept the larger batches, apply a dynamic topic override instead of widening the broker default:
+
+```bash
+kafka-configs.sh --bootstrap-server localhost:9092 \
+  --entity-type topics \
+  --entity-name large-documents \
+  --alter \
+  --add-config max.message.bytes=12582912
+```
+
+The exact safe value must be derived from the largest **serialized record and record batch**, not only the source file's nominal size. Test compressed and incompressible payloads because the producer request limit is effectively concerned with uncompressed batch size, while the broker batch limit is checked after compression when compression is enabled.
+
+Modern Kafka fetch limits are not always absolute. If the first record batch in the first non-empty partition is larger than `max.partition.fetch.bytes`, `fetch.max.bytes`, `replica.fetch.max.bytes`, or the corresponding replica response target, Kafka can still return that batch so the consumer or follower can make progress. The slide's claim that a consumer necessarily crashes is therefore too strong. Aligning the values remains important for predictable memory usage, fetch efficiency, and replication behavior.
+
+Large records increase resource use in several places:
+
+- a producer must serialize and buffer the record and may retry the complete request;
+- the leader must receive, validate, append, and replicate a large batch;
+- every follower transfers and stores the batch according to the replication factor;
+- each consumer fetches and decompresses the batch, potentially alongside data from several partitions;
+- Kafka Connect, Kafka Streams, MirrorMaker, proxies, and schema-aware serializers may have their own producer, consumer, or HTTP limits;
+- retention and replay multiply storage and network cost over the record's lifetime.
+
+Monitor request size, rejected records, producer buffer pressure, request latency, broker network and disk utilization, replication lag, consumer memory, processing time, and retry volume. Avoid increasing timeouts or memory limits blindly: benchmark the worst expected payload under failure and retry conditions.
+
+Use direct Kafka records when the payload genuinely belongs in the event stream, remains within a carefully tested bound, and consumers benefit from Kafka's atomic ordering and retention of that complete value. Prefer external object storage when payloads are very large, grow unpredictably, require range access, or are naturally files rather than events.
+
+Official references: [Kafka 3.9 producer configurations](https://kafka.apache.org/39/configuration/producer-configs/), [broker configurations](https://kafka.apache.org/39/configuration/broker-configs/), [consumer configurations](https://kafka.apache.org/39/configuration/consumer-configs/), and [topic-level configurations](https://kafka.apache.org/39/configuration/topic-level-configs/).
+
 Replication is not a backup by itself. Accidental deletion or a bad event can be replicated too, so critical data still needs a recovery strategy.
 
 ## 5. Deep dive: delivery semantics
@@ -676,6 +1080,54 @@ Because the same key normally maps to the same partition, a consumer sees those 
 Ordering can still be affected by application behavior. For example, a consumer that hands records to an unordered worker pool may finish later records before earlier ones. Good partition-key design and careful processing are therefore both necessary.
 
 Choosing too few partitions limits parallelism. Choosing too many increases metadata, file, replication, and rebalance overhead. Partition count is an architectural decision, not just a tuning knob.
+
+### Choosing the partition count
+
+There is no universal throughput value for one partition and no reliable rule such as “always use two or three partitions per broker.” A partition may handle several megabytes per second in one environment and much more or less in another. Measure with the real message sizes, serializers, compression, acknowledgement settings, replication factor, broker hardware, storage, network, and consumer logic planned for production.
+
+A useful starting calculation is:
+
+```text
+partitions for ingress = ceil(target producer bytes/sec / measured bytes/sec per partition)
+partitions for egress  = ceil(target consumer bytes/sec / measured bytes/sec per partition)
+
+initial partition count = max(
+    partitions for ingress,
+    partitions for egress,
+    required consumer parallelism
+)
+```
+
+Add deliberate headroom for traffic growth and failures, then load-test the complete pipeline. For a consumer group reading one topic, at most one active consumer can own each partition, so ten consumers require at least ten partitions if all ten must process concurrently. Extra consumers remain idle until partitions become available. A consumer can own several partitions.
+
+More partitions can provide:
+
+- greater producer and consumer parallelism;
+- more active consumers in a consumer group;
+- better distribution of partition leaders and replicas across brokers;
+- more Kafka Streams tasks for scaling a processing topology.
+
+However, every additional partition and replica has a cost:
+
+- more metadata for brokers and the KRaft controller quorum to manage;
+- more log segments, index files, file descriptors, and page-cache pressure;
+- more replication work and more partition leaders to recover or elect after failures;
+- potentially longer rebalances, recovery, reassignment, and operational tasks;
+- more per-partition producer batches, which can reduce batching efficiency at low traffic;
+- more state stores, changelog partitions, and restoration work for stateful Kafka Streams applications.
+
+Broker-count multipliers such as `3 × brokers` for a small cluster or `2 × brokers` for a large cluster are only rough historical intuitions. They do not account for message size, workload, hardware, replication, consumer processing speed, growth, or service-level objectives. Modern Kafka uses KRaft for metadata management; very high partition counts still increase controller and broker work even though ZooKeeper is no longer involved.
+
+Choose with these constraints in mind:
+
+1. Estimate peak ingress and egress throughput, including expected growth.
+2. Benchmark per-partition throughput under realistic conditions.
+3. Determine the maximum consumer and Kafka Streams parallelism required.
+4. Verify that brokers can support the resulting leaders, replicas, storage, and recovery time.
+5. Test failure scenarios, rebalances, and catch-up behavior—not only steady-state throughput.
+6. Monitor partition skew because a single hot key can overload one partition even when total capacity looks sufficient.
+
+It is possible to increase a topic's partition count later, but doing so can remap keyed records to different partitions and change per-key ordering across the expansion boundary. Kafka does not support simply decreasing a topic's partition count in place. This makes a modest amount of tested headroom useful, while excessive speculative partitioning should still be avoided.
 
 ## 7. Deep dive: consumer offsets and rebalancing
 
@@ -1395,7 +1847,392 @@ Two important cleanup strategies are:
 - **time/size retention**: old log segments are deleted after a configured duration or when size limits are reached;
 - **log compaction**: Kafka keeps the latest value for each key over time, which is useful for reconstructing current state.
 
-A compacted topic is still a log, not a normal key-value database. Compaction runs asynchronously, and older values may remain until cleanup occurs. A record with a key and a `null` value acts as a tombstone for that key.
+### Partitions and log segments
+
+A topic is divided into partitions, and each partition replica is stored on a broker as an ordered, append-only log. Kafka does not normally keep that entire log in one enormous file. It divides the partition into **segments**, which are manageable groups of files covering consecutive ranges of offsets.
+
+```mermaid
+flowchart LR
+    S0["Closed segment<br/>base offset 0<br/>records 0–957"] --> S1["Closed segment<br/>base offset 958<br/>records 958–1675"]
+    S1 --> S2["Closed segment<br/>base offset 1676<br/>records 1676–2453"]
+    S2 --> S3["Active segment<br/>base offset 2454<br/>records 2454–…"]
+    W["New record batches"] --> S3
+
+    classDef closed fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef active fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:3px;
+    classDef input fill:#f5f7fa,color:#202a38,stroke:#687386,stroke-width:1px;
+    class S0,S1,S2 closed;
+    class S3 active;
+    class W input;
+```
+
+Only the final segment is **active** for a given partition replica. The leader appends new record batches to its active segment, and followers fetch those batches into their replicas. When the active segment reaches a rolling condition, Kafka closes it and creates a new active segment. Closed segments are no longer appended to, although retention or compaction can later delete or rewrite them.
+
+On disk, a segment is represented by files whose name starts with the segment's **base offset**, commonly zero-padded to 20 digits:
+
+```text
+00000000000000002454.log        record batches
+00000000000000002454.index      offset-to-file-position index
+00000000000000002454.timeindex  timestamp-to-offset index
+00000000000000002454.txnindex   aborted-transaction metadata when needed
+```
+
+The `.log` file contains the actual record batches. Kafka's indexes are sparse rather than containing one entry for every record. To find an offset, Kafka uses the segment base offsets to choose a segment, consults the offset index for a nearby byte position, and scans forward in the log file. The time index supports timestamp-based offset lookup.
+
+#### When Kafka rolls a segment
+
+Kafka creates a new segment when a configured size or time limit is reached. Important broker defaults and their topic-level overrides include:
+
+| Broker configuration | Topic override | Purpose |
+|---|---|---|
+| `log.segment.bytes` | `segment.bytes` | Approximate maximum segment file size; the Kafka 3.9 broker default is 1 GiB |
+| `log.roll.ms` or `log.roll.hours` | `segment.ms` | Maximum time before Kafka rolls an active segment even if it is not full |
+| `log.roll.jitter.ms` or `log.roll.jitter.hours` | `segment.jitter.ms` | Adds variation so many partitions do not roll simultaneously |
+
+The size is approximate because record batches are appended atomically rather than split merely to hit the limit exactly. On a low-traffic topic, a time-based roll is important: without it, an active segment can remain open for a long time and delay cleanup of old records inside that segment.
+
+#### Why segment size matters
+
+Kafka applies deletion and compaction primarily to closed segments, not individual records in the active file. Segment settings therefore affect more than file organization:
+
+- **smaller segments** provide finer retention granularity and make old data eligible for cleanup sooner, but create more files, indexes, open-file activity, and metadata work;
+- **larger segments** reduce file-management overhead and may improve sequential I/O efficiency, but make cleanup less precise and can retain expired data longer;
+- large numbers of partitions multiply the number of active segment files and indexes across every replica;
+- compaction works on eligible closed segments and may rewrite several of them into cleaned segments.
+
+Time retention is not a guarantee that each record disappears at the exact configured millisecond. Kafka periodically checks segment eligibility and normally deletes a segment only when the segment as a whole is old enough and is no longer active. Size-based retention is also evaluated per partition log, so a topic's total retained size is roughly the per-partition limit multiplied by its partition count and replica storage.
+
+When old segments are deleted, Kafka does not renumber the surviving records. The partition's log-start offset advances, while later records retain their original offsets. A consumer requesting an offset older than the current log start receives an out-of-range condition and must follow its offset-reset or recovery policy.
+
+Useful cleanup-related topic configurations include:
+
+| Setting | Meaning |
+|---|---|
+| `cleanup.policy=delete` | Remove eligible old segments according to time or size retention |
+| `cleanup.policy=compact` | Retain the latest value for each key over time |
+| `cleanup.policy=compact,delete` | Apply both compaction and retention deletion |
+| `retention.ms` | Time limit used by delete-based retention |
+| `retention.bytes` | Approximate retained-byte limit per partition before old segments become eligible for deletion |
+| `segment.bytes` | Topic-specific segment-size limit |
+| `segment.ms` | Topic-specific time-based segment roll |
+
+#### Understanding `log.retention.hours`
+
+`log.retention.hours` is a **broker-level default** for how long Kafka keeps records in topics that use delete-based cleanup. In Kafka 3.9 its default is `168` hours, which is seven days:
+
+```properties
+log.retention.hours=168
+```
+
+Changing it to three days would look like:
+
+```properties
+log.retention.hours=72
+```
+
+The setting does not mean “delete every record exactly 72 hours after it was produced.” Kafka retention operates on log segments:
+
+```text
+record becomes older than retention period
+                  ↓
+its segment must be closed and eligible
+                  ↓
+Kafka's periodic retention check finds the segment
+                  ↓
+Kafka schedules the entire segment for deletion
+```
+
+An expired record can therefore remain temporarily when it shares a segment with newer records, when its segment is still active, or while Kafka is waiting for the next retention check. `segment.ms` can force low-traffic partitions to roll periodically so their old active segments eventually become eligible.
+
+Kafka provides the same broker retention default in several units:
+
+```properties
+log.retention.hours=168
+log.retention.minutes=10080
+log.retention.ms=604800000
+```
+
+Do not normally configure all three. If multiple forms are set, the more precise setting takes precedence: `log.retention.ms`, then `log.retention.minutes`, then `log.retention.hours`. Milliseconds are useful for automation and testing, while hours are easier for humans to read.
+
+The topic-level equivalent is `retention.ms`:
+
+```bash
+kafka-configs.sh --bootstrap-server localhost:9092 \
+  --entity-type topics \
+  --entity-name orders \
+  --alter \
+  --add-config retention.ms=259200000
+```
+
+That example gives the `orders` topic a three-day retention period and overrides the broker default for that topic. Topic-specific retention is useful because audit events, temporary telemetry, application events, and compacted state topics often need different lifetimes.
+
+Time and size retention can both apply to a topic using `cleanup.policy=delete`. Kafka can remove old closed segments when they exceed the time limit or when the partition exceeds `retention.bytes`. Setting time retention to `-1` disables the time limit, but another applicable policy—such as `retention.bytes`—can still remove data.
+
+Retention is independent of consumers:
+
+- Kafka can delete a segment even when a slow or stopped consumer has not read it.
+- Reading a record does not remove it or extend its lifetime.
+- Committing an offset does not control retention.
+- A consumer whose required offset was deleted must reset, recover from another source, or fail according to its configuration.
+
+A rough storage estimate is:
+
+```text
+retained logical data ≈ ingress bytes/sec × retention seconds
+broker storage        ≈ retained logical data × replication factor
+```
+
+Compression, indexes, transaction metadata, uneven partition traffic, replicas, and operational headroom affect the actual requirement. For example, a sustained 10 MB/s retained for seven days is about 6 TB of logical records; with replication factor three, the replicas require roughly 18 TB before overhead and safety margin.
+
+Choose retention from the recovery requirement, not only available disk space. It should cover expected consumer outages, replay and incident-investigation windows, deployment rollback, and legal or privacy requirements. Kafka retention is not a backup: accidental production, deletion, corruption, or administrative mistakes can affect the retained log and its replicas.
+
+Be especially careful when reducing retention on an existing busy topic. Large amounts of closed data may immediately become eligible during the next cleanup cycles, increasing disk and I/O activity and permanently removing history. Check topic overrides, consumer lag, segment ages, storage capacity, and backup requirements before applying the change.
+
+#### Log cleanup policy: `delete`
+
+With `cleanup.policy=delete`, Kafka treats a partition as a rolling history. New record batches are appended to the active segment on the right, while sufficiently old closed segments on the left become eligible for removal according to time or size limits.
+
+```mermaid
+flowchart LR
+    OLD["Old closed segment<br/>eligible for deletion"] --> S1["Closed segment"]
+    S1 --> S2["Closed segment"]
+    S2 --> ACTIVE["Active segment<br/>new writes append here"]
+    WRITE["New record batches"] --> ACTIVE
+    OLD -.-> DELETE["Marked and later<br/>removed from disk"]
+
+    classDef expired fill:#fff1f0,color:#9f1d20,stroke:#d9363e,stroke-width:2px,stroke-dasharray:5 5;
+    classDef closed fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef active fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:3px;
+    classDef input fill:#f5f7fa,color:#202a38,stroke:#687386,stroke-width:1px;
+    class OLD,DELETE expired;
+    class S1,S2 closed;
+    class ACTIVE active;
+    class WRITE input;
+```
+
+The lifecycle is approximately:
+
+1. Producers append record batches to the active segment.
+2. Kafka rolls that segment because of `segment.bytes` or `segment.ms`.
+3. A broker background task periodically checks closed segments against retention limits.
+4. Kafka selects eligible segments starting from the oldest end of the log.
+5. Selected files are marked for deletion and physically removed after the configured deletion delay.
+6. The partition's log-start offset advances past the deleted records.
+
+The active segment is not removed by normal retention cleanup. Deletion therefore has segment-level granularity and can temporarily retain more data than the configured limit.
+
+##### Time-only retention
+
+This broker-level configuration keeps approximately one week of history and places no size-based limit on an individual partition:
+
+```properties
+log.cleanup.policy=delete
+log.retention.hours=168
+log.retention.bytes=-1
+```
+
+The equivalent topic overrides are:
+
+```properties
+cleanup.policy=delete
+retention.ms=604800000
+retention.bytes=-1
+```
+
+`-1` disables that particular limit. Here it disables the size limit; time-based deletion still applies.
+
+##### Size-only retention
+
+This topic has no time limit but attempts to bound each partition to approximately 500 MiB:
+
+```properties
+cleanup.policy=delete
+retention.ms=-1
+retention.bytes=524288000
+```
+
+`retention.bytes` is a **per-partition** limit, not a whole-topic limit. For six partitions, `524288000` bytes permits approximately 3 GiB of leader data before segment granularity and overhead. With replication factor three, those partition replicas require roughly 9 GiB across the brokers, again before indexes, metadata, and safety margin.
+
+Because Kafka deletes whole closed segments and keeps an active segment, the physical size can exceed the requested value. If `segment.bytes` is large compared with `retention.bytes`, the overshoot can be substantial. Size-only retention also means records may live indefinitely when traffic is low enough to remain below the byte limit.
+
+##### Combined time and size retention
+
+Most production topics use both limits:
+
+```properties
+cleanup.policy=delete
+retention.ms=604800000
+retention.bytes=107374182400
+```
+
+This means “retain up to roughly seven days, but also constrain each partition to roughly 100 GiB.” Kafka can delete old segments when either the time condition or the size condition requires cleanup. The smaller effective window wins during high traffic.
+
+| Configuration | Result |
+|---|---|
+| `retention.ms=604800000`, `retention.bytes=-1` | Approximately seven days, regardless of size |
+| `retention.ms=-1`, `retention.bytes=524288000` | Unlimited by time, approximately 500 MiB per partition |
+| Both values positive | Bounded by both age and per-partition size |
+| Both values `-1` | No time- or size-based deletion; disk usage can grow without bound |
+
+`cleanup.policy=delete` is suitable for event histories, application logs, telemetry, and other data with a finite replay window. It should not be confused with deleting after consumption: the cleanup policy does not know whether every consumer has processed a record. Monitor disk usage, segment age, consumer lag, and the log-start offset so retention does not remove data that an important consumer still needs.
+
+#### Log cleanup policy: `compact`
+
+Log compaction keeps Kafka useful as a durable stream of the **latest known state for each key**. Instead of deleting records only because they are old, Kafka's log cleaner removes superseded values when a newer record with the same serialized key exists later in the same partition.
+
+Suppose one partition contains:
+
+| Offset | Key | Value |
+|---:|---|---|
+| 0 | `customer-1` | `{ "name": "Ana", "tier": "basic" }` |
+| 1 | `customer-2` | `{ "name": "Sam", "tier": "basic" }` |
+| 2 | `customer-1` | `{ "name": "Ana", "tier": "gold" }` |
+| 3 | `customer-3` | `{ "name": "Lee", "tier": "basic" }` |
+| 4 | `customer-2` | `{ "name": "Sam", "tier": "gold" }` |
+
+After eligible segments are compacted, Kafka may retain:
+
+| Offset | Key | Retained value |
+|---:|---|---|
+| 2 | `customer-1` | Latest state for `customer-1` |
+| 3 | `customer-3` | Latest state for `customer-3` |
+| 4 | `customer-2` | Latest state for `customer-2` |
+
+Kafka does not move the surviving records or assign new offsets. Offsets `0` and `1` become gaps, while records at offsets `2`, `3`, and `4` keep their original positions. A consumer must therefore treat offsets as ordered positions, not assume that every numeric offset still corresponds to a readable record.
+
+```mermaid
+flowchart LR
+    subgraph BEFORE["Before compaction"]
+        A0["0: A=v1"] --> B1["1: B=v1"] --> A2["2: A=v2"] --> C3["3: C=v1"] --> B4["4: B=v2"]
+    end
+
+    CLEANER["Log cleaner removes<br/>superseded values"]
+
+    subgraph AFTER["After compaction"]
+        A2K["2: A=v2"] --> C3K["3: C=v1"] --> B4K["4: B=v2"]
+    end
+
+    BEFORE --> CLEANER --> AFTER
+
+    classDef old fill:#fff1f0,color:#9f1d20,stroke:#d9363e,stroke-width:1px;
+    classDef kept fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef cleaner fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    class A0,B1 old;
+    class A2,C3,B4,A2K,C3K,B4K kept;
+    class CLEANER cleaner;
+```
+
+Compaction is asynchronous. Producing a newer value does not immediately erase the older value. The active segment is not compacted, and closed segments become cleanable according to cleaner eligibility settings. Consumers can therefore observe several versions of a key before cleanup runs.
+
+##### Keys and partitioning are essential
+
+Compaction compares serialized key bytes. Records intended to represent versions of the same entity must use a stable, non-null key and must reach the same partition:
+
+```java
+new ProducerRecord<>("customer-state", "customer-1", customerJson);
+```
+
+A changing key, a random key, or a null key prevents Kafka from recognizing records as versions of the same state. Increasing a topic's partition count can also remap future records for a key. Old and new versions may then exist in different partitions, which are compacted independently.
+
+##### Tombstones delete keys
+
+A record with a non-null key and a `null` value is a **tombstone**:
+
+```text
+offset 10: customer-1 -> current customer state
+offset 25: customer-1 -> null
+```
+
+During compaction, the tombstone causes older values for `customer-1` to be removed. Kafka retains the tombstone temporarily so consumers rebuilding state can observe the deletion. After `delete.retention.ms` and a later cleaning cycle, the tombstone itself can also disappear. Kafka 3.9's default `delete.retention.ms` is 24 hours.
+
+This creates an important operational constraint: a consumer performing a complete rebuild should be able to scan the compacted log within the tombstone-retention window, or it may miss a deletion marker and incorrectly preserve deleted state.
+
+##### Cleaner controls
+
+Common topic-level compaction settings and their Kafka 3.9 defaults include:
+
+| Setting | Kafka 3.9 default | Purpose |
+|---|---:|---|
+| `cleanup.policy` | `delete` | Must include `compact` to enable key-based compaction |
+| `segment.bytes` | `1073741824` (1 GiB) | Rolls the active segment when it reaches approximately this size |
+| `segment.ms` | `604800000` (7 days) | Ensures an active segment eventually closes even on a low-traffic partition |
+| `min.compaction.lag.ms` | `0` | Minimum time a record must remain uncompacted |
+| `max.compaction.lag.ms` | Effectively unlimited | Optional upper bound intended to prevent eligible records from waiting indefinitely |
+| `delete.retention.ms` | `86400000` (24 hours) | How long deletion tombstones remain available to consumers |
+| `min.cleanable.dirty.ratio` | `0.5` | Dirty-log proportion normally required before cleaning becomes worthwhile |
+
+`delete.retention.ms` applies specifically to tombstones; it is not a general delay before Kafka removes every superseded record. `segment.ms` also does not run the cleaner directly. It closes the active segment, allowing that segment to become part of the cleanable region later.
+
+##### How the cleaner rewrites segments
+
+Kafka divides a compacted partition conceptually into:
+
+- a **clean region** that has already been compacted;
+- a **dirty region** of closed segments containing newer updates that have not yet been cleaned;
+- the **active segment**, which continues receiving writes and is excluded from the current cleaning pass.
+
+```mermaid
+flowchart TB
+    subgraph BEFORE["Before a cleaning pass"]
+        S0["Closed segment<br/>offset range 0–99"] --> S1["Closed segment<br/>offset range 100–199"]
+        S1 --> S2["Closed segment<br/>offset range 200–299"]
+        S2 --> A["Active segment<br/>new writes continue"]
+    end
+
+    S0 --> CLEANER["Log cleaner builds a latest-offset map<br/>and copies only surviving records"]
+    S1 --> CLEANER
+    S2 --> CLEANER
+
+    CLEANER --> OUT["Cleaned output segment files<br/>covering logical offsets 0–299"]
+    OUT --> A2["Same active segment<br/>not rewritten by this pass"]
+    A -.->|"continues independently"| A2
+
+    classDef segment fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef active fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:3px;
+    classDef cleaner fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    class S0,S1,S2,OUT segment;
+    class A,A2 active;
+    class CLEANER cleaner;
+```
+
+The picture is logical: cleaned output may still consist of several physical files because Kafka respects segment-size limits. Kafka does not necessarily merge every input segment into one giant file.
+
+A cleaning pass works approximately as follows:
+
+1. The broker selects a partition whose closed dirty region is eligible for cleaning.
+2. The cleaner scans the dirty records and builds an in-memory map from each serialized key to its latest offset.
+3. It reads eligible closed segments in order and copies records that must survive into new segment files.
+4. A superseded record is skipped when the map shows a newer offset for the same key.
+5. Tombstones are retained or removed according to their age and `delete.retention.ms`.
+6. Kafka atomically swaps the cleaned files into the log and removes the replaced files after the deletion delay.
+7. The active segment continues accepting new writes throughout the process.
+
+Offsets and relative ordering of surviving records do not change. The cleaner removes records but does not renumber or reorder the ones it keeps.
+
+`min.cleanable.dirty.ratio=0.5` generally lets more dirty data accumulate before cleaning. Raising the ratio can make each cleaning pass more I/O-efficient but leaves duplicate values around longer. Lowering it can compact more aggressively but increases cleaner CPU and disk work. `min.compaction.lag.ms` protects very recent records from immediate compaction, while `max.compaction.lag.ms` can place an upper bound on waiting even if the dirty ratio remains low.
+
+Compaction creates disk and I/O work because cleaned files are written before old files are removed. Monitor cleaner backlog, maximum compaction delay, cleaner throughput, disk utilization, and available free space on brokers that host busy compacted partitions.
+
+##### `compact` versus `compact,delete`
+
+The policies can be combined:
+
+```properties
+cleanup.policy=compact,delete
+retention.ms=2592000000
+```
+
+With `compact` alone, Kafka aims to retain the latest known value for each key indefinitely, except for keys removed by tombstones. With `compact,delete`, Kafka still removes superseded values, but time or size retention can eventually delete even the remaining latest values when their segments become old enough. In this example, the topic is compacted and also bounded to approximately 30 days.
+
+| Requirement | Suitable policy |
+|---|---|
+| Preserve every event for a finite replay period | `delete` |
+| Reconstruct the latest state for every key | `compact` |
+| Keep latest state while also enforcing a maximum history window | `compact,delete` |
+
+Compacted topics are commonly used for database change streams, entity state, configuration, Kafka Streams changelog topics, and tables that consumers rebuild by replaying keyed updates. They are inappropriate when every historical transition is legally or operationally significant, because older versions are intentionally removed.
+
+A compacted topic remains an ordered log—not an immediately consistent key-value database. Kafka does not provide random lookup by key through the broker API; consumers still scan the log or maintain their own local/materialized state.
 
 ## 9. Kafka ecosystem
 
@@ -1406,6 +2243,211 @@ Kafka's surrounding tools cover more than basic production and consumption:
 - **Schema Registry-style systems** manage event schemas and compatibility, often with Avro, Protobuf, or JSON Schema;
 - **CDC connectors** publish database row changes as events;
 - **monitoring tools** track broker health, throughput, consumer lag, replication, and storage.
+
+### Why a schema registry is needed
+
+Kafka brokers store record keys and values as byte arrays. The broker knows the topic, partition, offset, timestamp, headers, and raw bytes, but it does not inherently know whether a value represents valid JSON, an Avro record, a Protobuf message, an image, or arbitrary binary data.
+
+```mermaid
+flowchart LR
+    P["Producer<br/>application"] --> S["Serializer"]
+    S -->|"serialized bytes"| K[("Kafka topic<br/>application payload is opaque")]
+    K -->|"the stored bytes"| C1["Consumer A<br/>deserializer"]
+    K -->|"the stored bytes"| C2["Consumer B<br/>deserializer"]
+
+    CHANGE["Producer changes a field name,<br/>type, or structure"] -.-> S
+    C1 -->|"schema mismatch"| F1["Deserialization or<br/>processing failure"]
+    C2 -->|"schema mismatch"| F2["Deserialization or<br/>processing failure"]
+
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef application fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef consumer fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:2px;
+    classDef risk fill:#fff1f0,color:#9f1d20,stroke:#d9363e,stroke-width:2px;
+
+    class K kafka;
+    class P,S application;
+    class C1,C2 consumer;
+    class CHANGE,F1,F2 risk;
+```
+
+The broker transports the record but does not verify that the application payload still matches what each consumer expects. A field rename, incompatible type change, or malformed record can therefore reach every subscribed consumer and break their deserialization or processing logic.
+
+Serialization and validation are therefore primarily client responsibilities. Without a shared data contract, one producer can change a field name, type, or structure while consumers still expect the previous format.
+
+#### Pipeline without a Schema Registry
+
+Without a Schema Registry, the producer and consumer usually keep separate assumptions about the record format in their own code or configuration:
+
+```mermaid
+flowchart LR
+    SRC[("Source<br/>system")] --> P["Producer"]
+    P -->|"serializes with its local format"| K[("Kafka<br/>topic")]
+    K -->|"opaque record bytes"| C["Consumer"]
+    C -->|"writes interpreted data"| TGT[("Target<br/>system")]
+
+    CHANGE["Unchecked field rename,<br/>type change, or malformed value"] -.-> P
+    C -->|"mismatch discovered late"| FAIL["Deserialization, processing,<br/>or target-write failure"]
+
+    classDef source fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef consumer fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:2px;
+    classDef risk fill:#fff1f0,color:#9f1d20,stroke:#d9363e,stroke-width:2px;
+
+    class SRC,P source;
+    class K kafka;
+    class C,TGT consumer;
+    class CHANGE,FAIL risk;
+```
+
+The source and target may be databases, APIs, files, search engines, or other applications. Kafka reliably transports and retains the producer's bytes, but it cannot determine whether those bytes still match the consumer's expectations. An incompatible change can therefore pass through Kafka successfully and fail only when the consumer deserializes the event, applies business logic, or writes it to the target.
+
+Teams can manage formats manually with shared classes and documentation, but independently deployed applications can drift. A Schema Registry makes the contract explicit, versions it centrally, and checks evolution before an incompatible schema is adopted.
+
+#### Pipeline with a Schema Registry
+
+Adding a Schema Registry gives the producer and consumer a shared, versioned contract while leaving the main data path unchanged:
+
+```mermaid
+flowchart LR
+    SRC[("Source<br/>system")] --> P["Producer<br/>schema-aware serializer"]
+    P -->|"compact payload + schema ID"| K[("Kafka<br/>topic")]
+    K -->|"compact payload + schema ID"| C["Consumer<br/>schema-aware deserializer"]
+    C --> TGT[("Target<br/>system")]
+
+    P -.->|"register or look up schema"| SR["Schema Registry<br/>schemas, versions, compatibility"]
+    C -.->|"retrieve schema by ID"| SR
+
+    classDef producer fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef consumer fill:#6c4df5,color:#fff,stroke:#5034ce,stroke-width:2px;
+    classDef registry fill:#299de0,color:#fff,stroke:#1578ad,stroke-width:2px;
+
+    class SRC,P producer;
+    class K kafka;
+    class C,TGT consumer;
+    class SR registry;
+```
+
+The sequence is:
+
+1. The producer selects a schema and registers it or looks up its existing ID.
+2. The registry accepts the schema only if it satisfies the configured backward, forward, or full compatibility policy.
+3. The producer-side serializer validates and encodes the record, then writes the compact payload and schema ID to Kafka.
+4. Kafka stores and transports those bytes without contacting the registry.
+5. The consumer reads the schema ID and retrieves the corresponding schema, normally caching it for later records.
+6. The consumer deserializes the event and writes the result to the target system.
+
+The registry's main purposes are to store and retrieve versioned schemas and to control schema evolution. Smaller messages are a benefit of compact formats such as Avro combined with a small schema ID; the registry alone does not compress payloads. Because the complete schema is not repeated in every event, producers and consumers can share a precise contract without adding large schema definitions to each Kafka record.
+
+For example, a consumer may expect:
+
+```json
+{
+  "orderId": "order-42",
+  "total": 49.90
+}
+```
+
+A producer deployment could accidentally begin publishing:
+
+```json
+{
+  "id": "order-42",
+  "total": "49.90 USD"
+}
+```
+
+Kafka accepts both values because both are just byte sequences to the broker. A consumer expecting `orderId` and a numeric `total` may then fail deserialization, reject the event, or—more dangerously—continue with missing or incorrectly interpreted data.
+
+#### Self-describing records and the broker boundary
+
+A durable event should carry enough metadata for a consumer to determine which contract produced it. "Self-describing" does not usually mean embedding the complete schema in every record. With registry-based serialization, a record commonly includes a schema identifier. The consumer uses that identifier to retrieve and cache the exact schema version. This allows different schema versions to coexist in a retained topic and makes old events reliably readable during replay.
+
+Kafka deliberately treats application keys and values as opaque bytes. A broker understands the Kafka protocol and record-batch envelope, and it can enforce authorization, size limits, checksums, timestamps, quotas, and topic settings. However, it does not interpret a payload field as an integer, string, order ID, or customer object.
+
+Validating application schemas inside every Kafka broker would:
+
+- couple broker operation and upgrades to every data format and domain schema;
+- use broker CPU to parse payloads instead of efficiently appending and serving record batches;
+- add latency and new failure modes to shared infrastructure;
+- make it harder for one cluster to carry Avro, Protobuf, JSON, text, images, and arbitrary binary data;
+- blur responsibility between the Kafka platform and application data contracts.
+
+Keeping brokers payload-agnostic also lets Kafka optimize storage and transfer. Kafka relies heavily on the operating system's page cache and can use zero-copy transfer paths such as `sendfile` when serving log data, reducing copies between kernel and user space. This does **not** mean Kafka uses no CPU or that data never enters memory: brokers still process requests, inspect record-batch metadata, manage replication, enforce quotas, and handle networking.
+
+Schema-aware serializers and a registry place validation at the producer boundary, before incompatible data enters a topic. Consumer deserializers then resolve the correct schema version. Compatibility rules allow those contracts to evolve deliberately without unexpectedly breaking downstream consumers.
+
+#### Schema Registry architecture and responsibilities
+
+The Schema Registry is logically separate from the Kafka brokers. It may run as a standalone service, as several instances for high availability, or as part of a managed platform. Producers and consumers normally communicate with it indirectly through schema-aware serializers and deserializers:
+
+- **Producers** register a schema or look up its existing identifier before publishing records.
+- **Consumers** use the identifier carried by a record to retrieve the correct schema for deserialization.
+- **The registry** stores schema definitions and versions and applies the configured evolution and compatibility rules.
+- **Kafka brokers** continue storing and distributing the resulting bytes without understanding the application schema.
+
+It is useful to distinguish two kinds of rejection. The registry rejects a **new incompatible schema** when someone tries to register it. The producer-side serializer rejects a **record that does not conform to its selected schema**, usually before the record reaches Kafka. The registry is not normally in the path of every message and does not inspect each record as Kafka transports it.
+
+A team must also agree on a schema-capable data format and subject-naming strategy. Apache Avro is a common choice because it has a compact binary representation and explicit schema-evolution rules. Protobuf and JSON Schema are also widely supported. A lightweight wire format typically places only a small schema identifier beside the serialized payload rather than embedding the complete schema in every event.
+
+A schema registry provides a central place to store and version the contracts used by producers and consumers. Common schema formats include Avro, Protobuf, and JSON Schema. The exact wire format and registry behavior depend on the chosen implementation, but the typical flow is:
+
+1. A team defines a schema for an event type.
+2. The producer's serializer registers the schema or looks up its existing registry ID.
+3. The registry checks the new schema against the configured compatibility policy.
+4. If accepted, the serializer encodes the record together with a schema identifier or equivalent metadata.
+5. Kafka stores and replicates the resulting bytes as usual.
+6. The consumer's deserializer reads the identifier, obtains and caches the corresponding schema, and reconstructs the consumer-side object.
+
+```text
+                         +-------------------+
+producer serializer <--> | Schema Registry   | <--> consumer deserializer
+        |                 | schemas + versions|
+        v                 +-------------------+
+      Kafka  ------------------------------------> consumer
+      stores bytes containing schema reference
+```
+
+The registry is normally part of schema registration and lookup, not a proxy through which every Kafka record travels. Serializers and deserializers cache schemas so ordinary processing does not require a registry network request for every record.
+
+#### Schema compatibility
+
+Compatibility rules prevent a schema from changing in ways that would unexpectedly break existing data or applications. The precise checks depend on the schema format and registry, but common policies are:
+
+- **Backward compatibility:** code using the new schema can read records written with the previous schema.
+- **Forward compatibility:** code using the previous schema can read records written with the new schema.
+- **Full compatibility:** both backward and forward compatibility are required.
+- **None:** schema evolution is accepted without compatibility checks.
+
+Adding an optional field with a suitable default is often compatible. Renaming a field, changing its type, making an optional field required, or removing a field can be incompatible depending on the format and compatibility policy.
+
+The policy should match the deployment strategy and retention model. Kafka can retain old events for a long time, so a new consumer may need to read records produced by many older schema versions. Compatibility may be checked only against the latest version or transitively against every prior version, depending on registry configuration.
+
+Registries usually organize schemas under **subjects** or another logical name. A common convention gives the key and value of a topic separate subjects because their schemas evolve independently:
+
+```text
+orders-key
+orders-value
+```
+
+Subject naming is an architectural decision. Topic-based naming is simple, while record-based strategies can allow the same event type to be reused across topics. Producers and consumers must use compatible naming strategies or they may look up different subjects for the same records.
+
+#### What a schema registry does—and does not—guarantee
+
+A schema registry can provide:
+
+- a discoverable contract for event fields and types;
+- controlled schema evolution;
+- version history and ownership visibility;
+- generated classes for strongly typed producers and consumers;
+- safer deserialization of historical records;
+- earlier rejection of incompatible producer changes.
+
+It does not automatically guarantee that every record is semantically correct. A schema can require `total` to be a number without proving that it is non-negative, that a referenced customer exists, or that an order's line items equal its total. Those business rules still belong in application validation or stream-processing logic.
+
+A registry can also be bypassed by a producer that sends arbitrary bytes with a plain serializer. Teams must standardize serializers, permissions, CI checks, and deployment practices if schema enforcement is required. Registry availability, authentication, authorization, backup, and schema caching should also be treated as production concerns.
+
+Use a schema registry when several independently deployed producers and consumers share durable Kafka events and need a controlled contract. For a small private topic with one tightly coupled application, the additional infrastructure may not always be necessary, but the data format should still be documented and versioned deliberately.
 
 ### Kafka Connect architecture
 
@@ -1458,6 +2500,283 @@ Connect also manages progress. A source connector stores where it stopped readin
 Use Kafka Connect when a suitable connector already exists and the job is mainly moving or lightly transforming data. Use a normal producer, consumer, or Kafka Streams application when the integration requires substantial business logic.
 
 Official reference: [Kafka 3.9 Connect overview and user guide](https://kafka.apache.org/39/kafka-connect/).
+
+### Kafka Streams architecture
+
+Kafka Streams is a Java library for building applications that continuously read records from Kafka, transform or combine them, and write results back to Kafka. It is useful when the application needs more processing logic than a normal source or sink connector should contain.
+
+```text
+input topics -> Kafka Streams application -> output topics
+                         |
+                         +-> local state stores
+                             backed by Kafka changelog topics
+```
+
+Kafka Streams is not a separate server product and does not require a dedicated Streams cluster. The library runs inside an ordinary Java application. The application instances coordinate through Kafka, while the Kafka brokers continue to store the input records, output records, offsets, and replicated state changes.
+
+Typical Kafka Streams use cases include:
+
+- **data transformation**: clean, normalize, filter, route, or reshape events;
+- **data enrichment**: join an event stream with reference data, such as adding customer or product information to an order;
+- **fraud detection**: combine recent activity and state to identify suspicious behavior as events arrive;
+- **monitoring and alerting**: calculate live metrics and emit alerts when a threshold or pattern is detected;
+- **real-time aggregation**: continuously calculate counts, totals, rates, and time-windowed results.
+
+The main operational characteristics are:
+
+- it is embedded in a standard Java application rather than deployed to a special Streams service;
+- it needs no separate processing cluster beyond the Kafka cluster that stores its records and internal state topics;
+- it scales from one application instance to multiple cooperating instances by distributing partition-based tasks;
+- it is fault tolerant because failed tasks can move to another instance and rebuild state from Kafka changelog topics;
+- it offers exactly-once processing capabilities for Kafka input, output, offsets, and Kafka-backed state;
+- topology operators process records one at a time conceptually, although the underlying consumers and producers still fetch, buffer, and send batches for efficiency.
+
+“One record at a time” therefore describes the programming and processing model, not the network transport. It does not mean that Kafka Streams performs a separate network request for every record.
+
+A Streams application defines a **topology**, which is a graph of processing steps:
+
+- source processors read Kafka topics;
+- operators filter, map, branch, join, group, aggregate, or window records;
+- sink processors write results to Kafka topics;
+- state stores retain data required by joins and aggregations.
+
+A small topology can look like this:
+
+```java
+Properties properties = new Properties();
+properties.put(StreamsConfig.APPLICATION_ID_CONFIG, "event-normalizer");
+properties.put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092");
+properties.put(
+        StreamsConfig.DEFAULT_KEY_SERDE_CLASS_CONFIG,
+        Serdes.String().getClass()
+);
+properties.put(
+        StreamsConfig.DEFAULT_VALUE_SERDE_CLASS_CONFIG,
+        Serdes.String().getClass()
+);
+
+StreamsBuilder builder = new StreamsBuilder();
+
+builder.<String, String>stream("raw-events")
+        .filter((key, value) -> value != null)
+        .mapValues(String::toUpperCase)
+        .to("normalized-events");
+
+KafkaStreams streams = new KafkaStreams(builder.build(), properties);
+Runtime.getRuntime().addShutdownHook(new Thread(streams::close));
+streams.start();
+```
+
+`application.id` identifies one logical Streams application. Instances with the same application ID cooperate and divide the work. Kafka Streams creates internal topics whose names include this ID, so unrelated applications must use different IDs.
+
+#### Streams, tables, and processing operations
+
+Kafka Streams provides two main data abstractions:
+
+- **`KStream`** represents an event stream. Every record is an independent fact, such as `OrderCreated` or `PageViewed`.
+- **`KTable`** represents the latest value for each key. A later record with the same key updates the previous value, making it suitable for current state such as an account profile or product price.
+- **`GlobalKTable`** replicates every partition of a table to every application instance. This can simplify lookups against small reference datasets, but each instance must store the complete table.
+
+Operations are either stateless or stateful:
+
+- stateless operations such as `filter`, `map`, `mapValues`, and `branch` process each record independently;
+- stateful operations such as joins, counts, aggregations, and windowing must remember earlier records.
+
+For stateful processing, Kafka Streams normally keeps a local state store close to the processing task. Changes are also written to Kafka changelog topics. If an application instance fails, another instance can reconstruct the store from the changelog and continue processing. Standby replicas can optionally reduce restoration time at the cost of additional storage and network traffic.
+
+#### Partitioning and scaling
+
+Kafka topic partitions determine the maximum useful parallelism of a topology stage. Kafka Streams converts input partitions into processing tasks and assigns those tasks across the running application instances.
+
+```text
+topic partition 0 -> task 0 -> application instance A
+topic partition 1 -> task 1 -> application instance B
+topic partition 2 -> task 2 -> application instance C
+```
+
+Starting another instance with the same `application.id` causes tasks to be redistributed. If there are more application processing threads than available tasks, some threads remain idle.
+
+Keys are especially important for stateful operations. Records that must be joined or aggregated together need compatible keys and partitioning. Kafka Streams may create repartition topics when a topology changes keys before a grouping or join. Choosing stable, evenly distributed keys avoids incorrect grouping and hot partitions.
+
+#### Time, windows, and late events
+
+Streams often need to group events by time, for example counting page views in five-minute windows. Kafka Streams distinguishes record timestamps from the wall-clock time of the processing machine. Window definitions, grace periods, and timestamp extraction determine where records belong and how late-arriving records are handled.
+
+Common window types include:
+
+- tumbling windows: fixed, non-overlapping intervals;
+- hopping windows: fixed intervals that can overlap;
+- sliding windows: windows based on the time difference between related records;
+- session windows: activity periods separated by inactivity gaps.
+
+The chosen window and grace period are part of the business meaning of the result, not merely performance settings.
+
+#### Processing guarantees
+
+By default, a Streams application provides at-least-once processing, so failures can cause a record to be processed again. Kafka Streams can use `processing.guarantee=exactly_once_v2` to coordinate consumed offsets, Kafka output records, and Kafka-backed state updates in transactions.
+
+Exactly-once processing applies to work coordinated through Kafka. It does not automatically make an arbitrary HTTP request, database update, email, or other external side effect exactly once. Integrations with external systems still need idempotency, transactions, deduplication, or another explicit consistency strategy.
+
+#### Kafka Streams versus other Kafka APIs
+
+The right API depends on whether the application is publishing events, consuming them with custom behavior, moving data between systems, or transforming streams already in Kafka:
+
+```mermaid
+flowchart LR
+    APPS["Applications, devices,<br/>and services"] --> P["Producer API"]
+    SDB[("Source<br/>database")] --> CS["Kafka Connect<br/>source connector"]
+
+    P -->|"publish records"| K[("Kafka<br/>topics")]
+    CS -->|"import records"| K
+
+    K -->|"poll records"| C["Consumer API"]
+    C --> OUT["Custom application,<br/>notification, or side effect"]
+
+    K -->|"export records"| CK["Kafka Connect<br/>sink connector"]
+    CK --> TDB[("Target<br/>database or service")]
+
+    K -->|"read topics"| KS["Kafka Streams<br/>Java application"]
+    KS -->|"write derived topics"| K
+
+    K -->|"query streams and tables"| SQL["ksqlDB<br/>streaming SQL"]
+    SQL -->|"write derived topics"| K
+
+    classDef api fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef stream fill:#299de0,color:#fff,stroke:#1578ad,stroke-width:2px;
+    classDef external fill:#f5f7fa,color:#202a38,stroke:#687386,stroke-width:1px;
+
+    class P,C,CS,CK api;
+    class K kafka;
+    class KS,SQL stream;
+    class APPS,SDB,OUT,TDB external;
+```
+
+| Tool | Best fit |
+|---|---|
+| Producer API | Publishing events from a custom application, service, or device with direct control over keys, partitions, acknowledgements, batching, and retries |
+| Consumer API | Reading events into custom application logic that needs direct control over polling, consumer groups, offset commits, retries, or external side effects |
+| Kafka Connect | Moving data between Kafka and external systems using reusable source and sink connector plugins |
+| Kafka Streams | Building Java applications for continuous transformations, joins, windows, aggregations, and Kafka-backed state |
+| ksqlDB | Expressing stream and table transformations with SQL while a separate ksqlDB server runs and manages the queries |
+
+Kafka Streams is a good choice when Kafka topics are the main inputs and outputs and the application needs real-time business logic. Kafka Connect is usually simpler when the requirement is only to copy data between Kafka and another system.
+
+ksqlDB, formerly branded KSQL, belongs to the Confluent ecosystem rather than the core Apache Kafka distribution. It is useful when a transformation can be expressed naturally in streaming SQL. Kafka Streams provides more control and general-purpose Java code, whereas ksqlDB trades some of that flexibility for faster SQL-based development and an independently operated server layer.
+
+Official reference: [Kafka 3.9 Streams documentation](https://kafka.apache.org/39/documentation/streams/).
+
+### Kafka multi-cluster replication
+
+A Kafka cluster can span several availability zones that have low-latency, reliable networking within one region. Stretching one cluster across distant geographic regions is usually a poor design: every produce request, replica acknowledgement, controller operation, leader election, and recovery is exposed to WAN latency and network partitions. Most global architectures therefore operate an independent Kafka cluster in each region and copy selected data asynchronously between them.
+
+```mermaid
+flowchart LR
+    subgraph AMER["Americas region"]
+        AA["Local applications"] --> KA[("Kafka cluster A")]
+    end
+
+    subgraph EUROPE["Europe region"]
+        EA["Local applications"] --> KE[("Kafka cluster B")]
+    end
+
+    subgraph APAC["Asia-Pacific region"]
+        PA["Local applications"] --> KP[("Kafka cluster C")]
+    end
+
+    subgraph CENTRAL["Analytics or recovery region"]
+        KD[("Kafka cluster D")]
+        DA["Analytics, archive,<br/>or standby applications"]
+        KD --> DA
+    end
+
+    KA -.->|"asynchronous replication<br/>of selected topics"| KD
+    KE -.->|"asynchronous replication<br/>of selected topics"| KD
+    KP -.->|"asynchronous replication<br/>of selected topics"| KD
+
+    classDef app fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    class AA,EA,PA,DA app;
+    class KA,KE,KP,KD kafka;
+```
+
+Applications normally connect to their local cluster. Replication runs between clusters in the background, so remote data arrives after some delay. This provides regional isolation but creates a non-zero **recovery point objective (RPO)**: records that have not reached the remote cluster can be unavailable or lost if the source region fails permanently.
+
+Common multi-cluster patterns include:
+
+| Pattern | Description | Main concern |
+|---|---|---|
+| Active/passive disaster recovery | One cluster serves production traffic and replicates to a standby cluster | Test failover, offset translation, write fencing, and failback |
+| Active/active by region | Applications write locally and consume replicated events from other regions | Avoid conflicting writes and replication loops |
+| Hub and spoke | Regional clusters replicate selected data to a central cluster | The hub needs enough WAN, storage, and processing capacity |
+| Aggregation | Many edge or departmental clusters feed analytics into one cluster | Define topic ownership, naming, filtering, and retention |
+| Migration | Data is mirrored temporarily while clients move to a new cluster | Decide the cutover point and stop duplicate writers safely |
+
+Apache Kafka provides **MirrorMaker 2**, which is built on Kafka Connect. Its main connector roles are:
+
+- `MirrorSourceConnector`: reads source topics and writes their records to the target cluster;
+- `MirrorCheckpointConnector`: creates consumer-offset checkpoints and can synchronize offsets for failover workflows;
+- `MirrorHeartbeatConnector`: emits heartbeats used to observe connectivity and replication paths.
+
+#### Replication mechanics and offsets
+
+At its core, most replication software is a specialized Kafka consumer connected to the source cluster plus a Kafka producer connected to the target cluster:
+
+```mermaid
+flowchart LR
+    ST[("Source cluster<br/>topic partition")] -->|"consume source records"| RC["Replication consumer"]
+    RC --> CP["Checkpoint, filtering,<br/>topic mapping, and retries"]
+    CP --> RP["Replication producer"]
+    RP -->|"produce copied records"| TT[("Target cluster<br/>topic partition")]
+
+    RC -.-> OM["Source-to-target<br/>offset mappings"]
+    RP -.-> OM
+
+    classDef kafka fill:#2f3b4d,color:#fff,stroke:#202a38,stroke-width:2px;
+    classDef process fill:#247bf2,color:#fff,stroke:#145ec0,stroke-width:2px;
+    classDef metadata fill:#f5f7fa,color:#202a38,stroke:#687386,stroke-width:1px;
+    class ST,TT kafka;
+    class RC,RP process;
+    class CP,OM metadata;
+```
+
+With a normal consumer-producer pipeline, the target broker assigns new offsets as records arrive. Source offset `42` therefore does not inherently become target offset `42`, and the record at offset `42` in two clusters is not guaranteed to be the same. Filtering, retries, pre-existing target data, retention, transaction markers, and independent writes can all make the offset spaces diverge.
+
+This does not mean failover must start from an arbitrary position. MirrorMaker 2 emits **offset-sync** records that map source offsets to target offsets and **checkpoint** records that associate consumer-group positions with those mappings. It can periodically synchronize translated group offsets to the target cluster when configured and when the target group is not actively consuming. The mapping can lag, so failover procedures still need testing and an explicit decision about possible replay or skipped records.
+
+Offset behavior depends on the replication technology. A basic replicator normally creates new target offsets; MirrorMaker 2 translates positions using checkpoints; some vendor-specific technologies, such as Confluent Cluster Linking mirror topics, can preserve offsets. Never assume offset preservation—verify the selected tool, topology, configuration, and failover procedure.
+
+#### Choosing a replication tool
+
+Evaluate existing, supported replication technology before building a custom consumer-producer service. Replication must handle topic discovery, partition changes, retries, duplicates, backpressure, security, metrics, checkpoints, configuration synchronization, and recovery after partial failure.
+
+| Tool or approach | Model | Guidance |
+|---|---|---|
+| [Apache MirrorMaker 2](https://kafka.apache.org/39/operations/geo-replication-cross-cluster-data-mirroring/) | Open-source Kafka Connect connectors shipped with Kafka | The normal starting point for Apache Kafka 3.9. The original MirrorMaker 1 is deprecated. |
+| [Confluent Cluster Linking](https://docs.confluent.io/platform/current/multi-dc-deployments/cluster-linking/) | Commercial, broker-integrated mirror topics | Does not require Connect and can provide byte-for-byte, offset-preserving replication where the supported Confluent deployment permits it. |
+| [Confluent Replicator](https://docs.confluent.io/platform/current/multi-dc-deployments/) | Commercial Kafka Connect-based replication | Useful in supported Confluent environments; licensing and feature behavior must be included in the design. |
+| [Uber uReplicator](https://github.com/uber/uReplicator) | Open-source replication system originally built to improve MirrorMaker 1 operations | A historically important alternative. Its architecture and documentation include older ZooKeeper-era dependencies, so verify maintenance and compatibility before adopting it for Kafka 3.9/KRaft. |
+| [Salesforce Mirus](https://github.com/salesforce/mirus) | Open-source, Kafka Connect-based cross-cluster replication | Designed for high-volume multi-cluster operation; evaluate its current release activity, Kafka compatibility, and operational fit. |
+| Custom Kafka, Flink, or stream-processing application | Application-specific consumer and producer | Consider only when requirements cannot be met by a supported replicator and the team is prepared to own all failure, offset, scaling, and upgrade behavior. |
+| Managed-cloud replication | Provider-specific service | Can reduce operational work, but verify supported sources and targets, offset behavior, networking, cost, security, and portability. |
+
+Company-specific tools are useful case studies, not automatic recommendations. Many were created to solve limitations of MirrorMaker 1 at a particular scale and time. For a new Kafka 3.9 design, compare the current MirrorMaker 2 implementation and supported platform-native options against measured requirements before selecting an older project or writing a new replicator.
+
+MirrorMaker 2 uses cluster aliases and, by default, names a remote topic using its source, such as `us.orders`. This makes provenance visible and helps prevent a record from being copied endlessly around a bidirectional topology. Replacing this policy with identical topic names requires careful loop prevention and clear ownership rules.
+
+Multi-cluster replication is not the same as partition replication inside one Kafka cluster:
+
+- in-cluster replicas share one partition identity and participate in leader election;
+- remote clusters have independent brokers, cluster IDs, partition logs, and offsets;
+- cross-cluster copying is normally asynchronous and consumer-producer replicators assign target-cluster offsets unless the selected technology explicitly preserves them;
+- Kafka transactions and exactly-once guarantees do not automatically span clusters;
+- consumer positions may require checkpointing and offset translation during failover.
+
+Topic data alone is not a complete platform recovery plan. Verify which topic configurations are synchronized and manage ACLs, users, certificates, quotas, Schema Registry subjects, connector configurations, secrets, application state, and external databases separately when the replication tool does not copy them.
+
+For active/active deployments, a safer design gives each region ownership of distinct topics or keys and treats replicated topics as read-only remote views. Allowing two regions to modify the same logical record independently creates conflict-resolution and split-brain problems that Kafka does not solve automatically.
+
+Secure inter-cluster links with TLS and authentication, budget for WAN bandwidth and egress cost, and monitor replication lag, checkpoint freshness, throughput, errors, and heartbeats. Disaster-recovery exercises should measure both **RPO**—how much recent data may be missing—and **recovery time objective (RTO)**—how long applications take to resume safely in the target region.
 
 Modern Kafka clusters use the Kafka Raft metadata mode, commonly called KRaft, to manage cluster metadata without Apache ZooKeeper.
 
